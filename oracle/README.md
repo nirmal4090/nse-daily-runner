@@ -1,6 +1,6 @@
 # Running on an Oracle Cloud Always Free VM
 
-The VM runs the same jobs as the GitHub workflows, on systemd timers in New York time, and writes data only
+Optional alternative to the GitHub workflows (not in use). The VM runs the same jobs as the GitHub workflows, on systemd timers in New York time, and writes data only
 to the private Hugging Face dataset. The code repo stays private; the VM reads it with a read-only deploy key.
 
 | Timer | When (New York) | Job |
