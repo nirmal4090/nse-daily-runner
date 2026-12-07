@@ -91,8 +91,8 @@ def year(y):
     pd.DataFrame(files).to_csv(f"{OUT}/files_{y}.csv", index=False)
     json.dump({"year": y, "files": len(files), "shape_mismatch": sum(not f["same_shape"] for f in files),
                "cells_restored": len(changed), "other_differences": other,
-               "by_column_value": pd.DataFrame(changed).groupby(["column", "new_value"]).size().astype(int)
-               .rename(lambda k: "|".join(k)).to_dict() if changed else {}},
+               "by_column_value": {f"{c}|{v}": int(k) for (c, v), k in
+                                   pd.DataFrame(changed).groupby(["column", "new_value"]).size().items()} if changed else {}},
               open(f"{OUT}/summary_{y}.json", "w"), indent=1)
     for n_ in (f"cells_{y}.csv", f"files_{y}.csv", f"summary_{y}.json"):
         upload(f"{OUT}/{n_}", f"years/{n_}")
