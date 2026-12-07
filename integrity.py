@@ -29,7 +29,9 @@ ROOT = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, ROOT)
 OUT = os.path.join(ROOT, "integrity_out")
 RID = os.environ.get("HF_REPO", "nirmal4090/nse-daily")
-TOKEN = os.environ.get("HF_TOKEN")
+TOKEN = "".join(os.environ.get("HF_TOKEN", "").split()) or None
+if TOKEN:
+    os.environ["HF_TOKEN"] = TOKEN
 FLAG_CAP = 200          # flagged_records rows kept per (file, check); counts in integrity_issues are always full
 
 # ---------------------------------------------------------------- issue registry

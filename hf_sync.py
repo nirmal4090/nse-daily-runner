@@ -21,6 +21,9 @@ from huggingface_hub import HfApi, hf_hub_download
 from huggingface_hub.utils import EntryNotFoundError
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
+# A pasted secret often carries a trailing space or line break, which HTTP rejects; strip it once here.
+if os.environ.get("HF_TOKEN"):
+    os.environ["HF_TOKEN"] = "".join(os.environ["HF_TOKEN"].split())
 api = HfApi(token=os.environ.get("HF_TOKEN"))
 
 CARD = """---
