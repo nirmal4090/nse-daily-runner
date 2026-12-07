@@ -32,7 +32,7 @@ RID = os.environ.get("HF_REPO", "nirmal4090/nse-daily")
 TOKEN = "".join(os.environ.get("HF_TOKEN", "").split()) or None
 if TOKEN:
     os.environ["HF_TOKEN"] = TOKEN
-FLAG_CAP = 200          # flagged_records rows kept per (file, check); counts in integrity_issues are always full
+FLAG_CAP = 5000         # flagged_records rows kept per (file, check); counts in integrity_issues are always full
 
 # ---------------------------------------------------------------- issue registry
 # check -> (question numbers, severity, proposed action)
@@ -230,10 +230,15 @@ def parse_day(s):
 
 def text_date(t):
     """First date written in free text (titles of participant / fo_ban / fii_stats files)."""
-    for pat in (r"(\d{1,2}-[A-Za-z]{3,9}-\d{4})", r"([A-Za-z]{3,9}\.? \d{1,2}, \d{4})", r"(\d{2}-\d{2}-\d{4})"):
+    for pat in (r"(\d{1,2}-[A-Za-z]{3,9}-\d{4})", r"([A-Za-z]{3,9}\.? ?\d{1,2}, ?\d{4})", r"(\d{2}-\d{2}-\d{4})",
+                r"(\d{1,2}/\d{1,2}/\d{4})", r"(\d{1,2} [A-Za-z]{3,9},? \d{4})", r"(\d{2}[A-Za-z]{3}\d{4})"):
         m = re.search(pat, t)
         if m:
-            d = parse_day(m.group(1).replace(".", ""))
+            g = re.sub(r",(?=\d)", ", ", m.group(1).replace(".", ""))
+            g = re.sub(r"^([A-Za-z]{3,9})(\d)", r"\1 \2", g)
+            if re.fullmatch(r"\d{1,2} [A-Za-z]{3,9},? \d{4}", g):
+                g = "-".join(g.replace(",", "").split())
+            d = parse_day(g)
             if d:
                 return d
     return None
@@ -423,6 +428,11 @@ def check_fo(L, day, path, text, idx_close):
                     d = s.diff().dropna() * sign
                     v = d[d < -np.maximum(1.0, 0.01 * s.loc[d.index])]
                     mono += len(v)
+                    idx = list(s.index)
+                    for k in v.index:
+                        pk = idx[idx.index(k) - 1]
+                        L.flag("chain_monotonicity", ds, day, path, f"{sym}|{str(e)[:10]}|{'CE' if sign < 0 else 'PE'}|{k}",
+                               "settle", f"settle={s.loc[k]}", f"strike {pk} settle={s.loc[pk]}")
                     if len(v) and len(ex_mono) < 3:
                         ex_mono.append(f"{sym} {str(e)[:10]} strike {v.index[0]}")
     if varies:
@@ -931,7 +941,7 @@ def year(y):
                 else:
                     cd = None
                 if cd is not None:
-                    check_content_date(L, ds, d, rp, cd, st)
+                    check_content_date(L, ds, d, rp, cd, st, text)
                 if st["rows"] == 0 and ds not in ("fo_ban", "block_deals", "bulk_deals"):
                     L.issue("empty_file", ds, d, rp, 1, "file opens but holds no data rows")
             except Exception as e:
@@ -993,12 +1003,14 @@ def rel(local, p):
     return os.path.relpath(p, local)
 
 
-def check_content_date(L, ds, d, rp, cd, st):
+def check_content_date(L, ds, d, rp, cd, st, text=None):
     cd = {x for x in cd if x} if cd else set()
     st["content_date"] = "|".join(sorted(cd))
     if not cd:
         st["name_date_ok"] = ""
-        L.issue("content_date_missing", ds, d, rp, 1, "no date found inside the file")
+        # shape of the first line (digits -> 9) shows whether the format has a date at all
+        shape = re.sub(r"\d", "9", (text or "").lstrip().split("\n", 1)[0])[:160] if text else ""
+        L.issue("content_date_missing", ds, d, rp, 1, "no date found inside the file", f"first line: {shape}")
     elif d in cd and len(cd) == 1:
         st["name_date_ok"] = True
     else:
@@ -1560,6 +1572,15 @@ def combine():
         "changes_applied": int((chg.status == "applied_earlier").sum()), "changes_proposed": int((chg.status == "proposed").sum()),
         "raw_check": rawchk.status.value_counts().to_dict() if len(rawchk) else {},
     }
+    # flag rows vs unique records: one record can carry several checks (e.g. null_key_field + invalid_series)
+    fu = flg.assign(uk=flg.path.astype(str) + "|" + flg.record_key.astype(str))
+    nums["flag_rows"], nums["unique_flagged_records"] = int(len(fu)), int(fu.uk.nunique())
+    per = fu.groupby("uk").check.apply(lambda x: "+".join(sorted(set(x))))
+    combos = per.value_counts().rename_axis("checks_on_same_record").reset_index(name="records")
+    combos.to_csv(f"{F}/audit/flag_overlaps.csv", index=False)
+    capped = pd.to_numeric(iss.records_affected, errors="coerce").groupby(iss.check).sum()
+    capped = capped[capped.index.isin(fu.check.unique())]
+    nums["flag_rows_capped_checks"] = {c: int(n) for c, n in capped.items() if n > (fu.check == c).sum()}
     json.dump(nums, open(f"{F}/audit/numbers.json", "w"), indent=1, default=str)
     print(json.dumps(nums, indent=1, default=str)[:6000])
 
