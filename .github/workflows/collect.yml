@@ -53,7 +53,7 @@ jobs:
     timeout-minutes: 60
     env:
       HF_TOKEN: ${{ secrets.HF_TOKEN }}
-      HF_REPO: ${{ vars.HF_REPO }}
+      HF_REPO: ${{ vars.HF_REPO || 'nirmal4090/nse-daily' }}
       DATE: ${{ github.event.inputs.date }}
       DAYS: ${{ github.event.inputs.days || '7' }}
     steps:
