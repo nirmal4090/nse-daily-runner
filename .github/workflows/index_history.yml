@@ -4,8 +4,6 @@ name: Backfill index history
 # from niftyindices.com, saved to index_history/ in the Hugging Face dataset. Safe to rerun.
 on:
   workflow_dispatch:
-  schedule:
-    - cron: "0 16 * * 6"   # Saturdays 21:30 IST, keeps the series current
 
 permissions:
   contents: read

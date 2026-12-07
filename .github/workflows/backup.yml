@@ -1,7 +1,5 @@
 name: Backup HF dataset (weekly)
 on:
-  schedule:
-    - cron: '30 4 * * 0'      # Sundays 04:30 UTC, no market day affected
   workflow_dispatch:
 permissions:
   contents: read

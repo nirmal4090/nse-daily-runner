@@ -2,17 +2,6 @@ name: Collect NSE daily files
 
 # Data is stored only in a private Hugging Face dataset (HF_TOKEN secret). This repo holds code only.
 on:
-  schedule:
-    # Weekdays around 9:23 AM America/New_York time = 7:30 PM IST in winter, 6:30 PM IST in summer.
-    # Cron is UTC only, so both 13:23 and 14:23 UTC are listed and the gate job keeps the one that is 9 AM in New York.
-    # Late files from a session are picked up by the next run's 7-day gap-fill.
-    # Off the top of the hour: GitHub delays or drops many :00 schedules when it is busy.
-    - cron: "23 13 * * 1-5"   # ~9:23 AM EDT (summer)
-    - cron: "23 14 * * 1-5"   # ~9:23 AM EST (winter)
-    # Catch-up runs in case GitHub starts the morning run very late or skips it; collect.py skips
-    # files it already has, so a repeat run only fills what is missing.
-    - cron: "41 17 * * 1-5"   # ~12:41 PM EST / 1:41 PM EDT
-    - cron: "41 21 * * 1-5"   # ~4:41 PM EST / 5:41 PM EDT
   workflow_dispatch:
     inputs:
       date:
