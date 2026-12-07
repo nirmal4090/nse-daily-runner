@@ -16,6 +16,7 @@ import gzip
 import io
 import json
 import os
+import time
 import re
 import sys
 import zipfile
@@ -152,7 +153,15 @@ def build(ds, y):
     pats = {"cm": [f"history/{y}/cm_bhav/*", f"data/{y}/*/*/cm_bhav.csv.gz"],
             "delivery": [f"history/{y}/delivery/*", f"data/{y}/*/*/delivery.csv.gz"],
             "participant": [f"history/{y}/participant/*", f"data/{y}/*/*/participant_*.csv"]}[ds]
-    local = snapshot_download(rid, repo_type="dataset", token=api.token, local_dir=f"/tmp/u{ds}{y}", allow_patterns=pats)
+    for i in range(6):   # HF answers 429 when many jobs start at once
+        try:
+            local = snapshot_download(rid, repo_type="dataset", token=api.token, local_dir=f"/tmp/u{ds}{y}",
+                                      allow_patterns=pats)
+            break
+        except Exception as e:
+            if "429" not in str(e) or i == 5:
+                raise
+            time.sleep(90 * (i + 1))
     jobs = jobs_for(ds, local, y)
     if not jobs:
         print(f"{ds} {y}: no files")

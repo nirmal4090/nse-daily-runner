@@ -47,7 +47,9 @@ redistribution. Keep this dataset private.**
 
 
 def repo_id() -> str:
-    rid = os.environ.get("HF_REPO") or f"{api.whoami()['name']}/nse-daily"
+    if os.environ.get("HF_REPO"):   # dataset exists already; skip the create call (it counts against HF's API rate limit)
+        return os.environ["HF_REPO"]
+    rid = f"{api.whoami()['name']}/nse-daily"
     api.create_repo(rid, repo_type="dataset", private=True, exist_ok=True)
     return rid
 
