@@ -16,6 +16,7 @@ import hashlib
 import io
 import json
 import os
+import time
 import re
 import sys
 import zipfile
@@ -678,11 +679,22 @@ def layout_sig(ds, text):
     return hashlib.md5("|".join(cols).encode()).hexdigest()[:8], len(cols)
 
 
+def _retry(fn, *a, **k):
+    """HF answers 429 when many jobs start at once; wait out the 5-minute window and try again."""
+    for i in range(6):
+        try:
+            return fn(*a, **k)
+        except Exception as e:
+            if "429" not in str(e) and "rate limit" not in str(e).lower() or i == 5:
+                raise
+            time.sleep(90 * (i + 1))
+
+
 def year(y):
     from huggingface_hub import snapshot_download
     y = int(y)
     L = Log()
-    local = snapshot_download(RID, repo_type="dataset", token=TOKEN, local_dir=f"/tmp/i{y}", allow_patterns=[
+    local = _retry(snapshot_download, RID, repo_type="dataset", token=TOKEN, local_dir=f"/tmp/i{y}", allow_patterns=[
         f"history/{y}/**", f"history_raw/history/{y}/**", f"data/{y}/**", f"cm_unified/cm_{y}.parquet",
         f"fo_unified/fo_{y}.parquet", f"delivery_unified/delivery_{y}.parquet",
         f"participant_unified/participant_{y}.parquet", f"reference/parts/lots_{y}.csv", "index_history/*.csv",
