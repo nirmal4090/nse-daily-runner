@@ -130,7 +130,11 @@ def collect_day(s, d: date, today: date) -> dict:
         if prev.get("status") == "OK":
             # NSE adds the debt/G-Sec and futures indices to ind_close_all later in the evening: a copy taken on the
             # session day itself is fetched once more on a later day so the stored file is NSE's complete one
-            if not (name == "indices.csv" and d < today and str(prev.get("checked_at", "")).startswith(d.isoformat())):
+            # Snapshots (bulk/block deals, ban list) show NSE's latest list, so a run just after midnight IST can save
+            # the previous session's list under the new date; re-fetch them on every run of the day so the last run wins.
+            refetch_snapshot = name in SNAPSHOTS and d == today
+            if not refetch_snapshot and \
+                    not (name == "indices.csv" and d < today and str(prev.get("checked_at", "")).startswith(d.isoformat())):
                 continue
         if weekend and name != "cm_bhav.csv" and st.get("cm_bhav.csv", {}).get("status") != "OK":
             break
