@@ -1,0 +1,61 @@
+name: Build fo_unified (one F&O layout)
+on:
+  # Daily: after each daily collection run finishes, rebuild the current year so new sessions appear
+  workflow_run:
+    workflows: ["Collect NSE daily files"]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      years:
+        description: 'JSON list of years (blank = 2000..2026)'
+        required: false
+permissions:
+  contents: read
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      years: ${{ steps.y.outputs.years }}
+    steps:
+      - id: y
+        env:
+          YEARS: ${{ github.event.inputs.years }}
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_run" ]; then YEARS="[$(date -u +%Y)]"; [ "$(date -u +%m%d)" -le 0107 ] && YEARS="[$(( $(date -u +%Y) - 1 )),$(date -u +%Y)]"; fi
+          if [ -z "$YEARS" ]; then YEARS=$(python3 -c 'import datetime;print(list(range(2000,datetime.date.today().year+1)))'); fi
+          echo "years=$YEARS" >> "$GITHUB_OUTPUT"
+  year:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        year: ${{ fromJSON(needs.plan.outputs.years) }}
+    env:
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
+      HF_REPO: ${{ vars.HF_REPO || 'nirmal4090/nse-daily' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt pyarrow
+      - run: python fo_unified.py year ${{ matrix.year }}
+  finish:
+    needs: year
+    if: always()
+    runs-on: ubuntu-latest
+    env:
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
+      HF_REPO: ${{ vars.HF_REPO || 'nirmal4090/nse-daily' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt pyarrow
+      - run: python fo_unified.py finish

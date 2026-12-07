@@ -1,0 +1,70 @@
+name: RBI T-bill auctions (fetch and compare)
+on:
+  workflow_dispatch:
+    inputs:
+      years:
+        description: 'JSON list of years (blank = 1997..now)'
+        required: false
+      dump:
+        description: 'print unparsed pages (1 = yes)'
+        required: false
+permissions:
+  contents: read
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      years: ${{ steps.y.outputs.years }}
+    steps:
+      - id: y
+        env:
+          YEARS: ${{ github.event.inputs.years }}
+        run: |
+          if [ -z "$YEARS" ]; then YEARS=$(python3 -c 'import datetime;print(list(range(1997,datetime.date.today().year+1)))'); fi
+          echo "years=$YEARS" >> "$GITHUB_OUTPUT"
+  year:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        year: ${{ fromJSON(needs.plan.outputs.years) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.12'}
+      - run: pip install pandas
+      - run: python rates/rbi_tbill.py year ${{ matrix.year }}
+        env: {DUMP: "${{ github.event.inputs.dump }}"}
+      - uses: actions/upload-artifact@v4
+        with: {name: 'pr_${{ matrix.year }}', path: rates_out/, retention-days: 1}
+  dbie:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.12'}
+      - run: pip install pandas
+      - run: python rates/rbi_tbill.py dbie
+      - uses: actions/upload-artifact@v4
+        with: {name: dbie, path: rates_out/, retention-days: 1}
+  collect:
+    needs: [year, dbie]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with: {path: rates_out, merge-multiple: true}
+      - uses: actions/checkout@v4
+        with: {path: repo}
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.12'}
+      - run: pip install -r repo/requirements.txt pandas
+      - name: compare and build rates/ on HF
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_REPO: ${{ vars.HF_REPO || 'nirmal4090/nse-daily' }}
+        run: |
+          cp -r rates_out repo/ && cd repo && python rates/rates_build.py

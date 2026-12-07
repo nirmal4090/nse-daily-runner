@@ -1,0 +1,51 @@
+name: Build rates (RBI T-bill risk-free rate)
+on:
+  # Daily after the NSE collect (and by hand): re-reads this year's RBI auction press releases and DBIE (or takes all
+  # years from a full fetch run), then rebuilds rates/ on HF
+  workflow_run:
+    workflows: ["Collect NSE daily files"]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      seed_run_id:
+        description: 'Run id of a full "RBI T-bill auctions (fetch and compare)" run to take all years from'
+        required: false
+permissions:
+  contents: read
+  actions: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
+      HF_REPO: ${{ vars.HF_REPO || 'nirmal4090/nse-daily' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.12'}
+      - run: pip install -r requirements.txt pandas
+      - if: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.seed_run_id != '' }}
+        uses: actions/download-artifact@v4
+        with:
+          name: rbi_all
+          path: rates_out
+          run-id: ${{ github.event.inputs.seed_run_id }}
+          github-token: ${{ github.token }}
+      - name: fetch this year from RBI
+        if: ${{ github.event_name != 'workflow_dispatch' || github.event.inputs.seed_run_id == '' }}
+        run: |
+          python rates/rbi_tbill.py year $(date -u +%Y)
+          if [ "$(date -u +%m%d)" -le 0110 ]; then python rates/rbi_tbill.py year $(( $(date -u +%Y) - 1 )); fi
+          python rates/rbi_tbill.py dbie
+      - name: Private inputs from HF (bootstrap once from the RATES_INPUT_B64 secret)
+        env:
+          RATES_INPUT_B64: ${{ secrets.RATES_INPUT_B64 }}
+        run: |
+          python inputs.py pull || true
+          if [ ! -s rates_input/rf_auctions.csv ] && [ -n "$RATES_INPUT_B64" ]; then
+            echo "$RATES_INPUT_B64" | base64 -d | tar xz
+            python inputs.py push rates_input/rf_auctions.csv rates_input/handbook_pdf_auctions.csv
+          fi
+          test -s rates_input/rf_auctions.csv || { echo "::error::rates_input/rf_auctions.csv is not on HF yet (add the RATES_INPUT_B64 secret once)"; exit 1; }
+      - run: python rates/rates_build.py

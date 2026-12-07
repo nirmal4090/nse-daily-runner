@@ -1,0 +1,30 @@
+name: Backfill index history
+
+# Daily OHLC, total return index and P/E, P/B, dividend yield for ~30 Nifty indices from 2000, 
+# from niftyindices.com, saved to index_history/ in the Hugging Face dataset. Safe to rerun.
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 16 * * 6"   # Saturdays 21:30 IST, keeps the series current
+
+permissions:
+  contents: read
+
+jobs:
+  indices:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
+      HF_REPO: ${{ vars.HF_REPO }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - run: python index_history.py --out index_history
+      - run: python hf_sync.py push-indices
+      - name: Refresh HISTORY.md (kept on HF)
+        run: python hf_sync.py history-index && python -c "import hf_sync; hf_sync.api.upload_file(path_or_fileobj='HISTORY.md', path_in_repo='HISTORY.md', repo_id=hf_sync.repo_id(), repo_type='dataset', commit_message='HISTORY.md')"

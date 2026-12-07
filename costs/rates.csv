@@ -1,0 +1,71 @@
+charge,segment,side,basis,rate_pct,from_date,to_date,confidence,source
+stt,equity_delivery,both,turnover,0.075,2004-10-01,2005-05-31,high,Finance (No.2) Act 2004; Zerodha TradingQnA STT history
+stt,equity_delivery,both,turnover,0.1,2005-06-01,2006-05-31,high,Finance Act 2005
+stt,equity_delivery,both,turnover,0.125,2006-06-01,2013-05-31,high,Finance Act 2006
+stt,equity_delivery,both,turnover,0.1,2013-06-01,,high,Finance Act 2013; NSE/FATAX/63809 (unchanged Oct 2024); FYERS notice Apr 2026 (unchanged)
+stt,equity_intraday,sell,turnover,0.015,2004-10-01,2005-05-31,high,Finance (No.2) Act 2004
+stt,equity_intraday,sell,turnover,0.02,2005-06-01,2006-05-31,high,Finance Act 2005
+stt,equity_intraday,sell,turnover,0.025,2006-06-01,,high,Finance Act 2006; NSE/FATAX/63809
+stt,futures,sell,turnover,0.01,2004-10-01,2005-05-31,high,Finance (No.2) Act 2004
+stt,futures,sell,turnover,0.0133,2005-06-01,2006-05-31,high,Finance Act 2005
+stt,futures,sell,turnover,0.017,2006-06-01,2013-05-31,high,Finance Act 2006
+stt,futures,sell,turnover,0.01,2013-06-01,2023-03-31,high,Finance Act 2013
+stt,futures,sell,turnover,0.0125,2023-04-01,2024-09-30,high,Finance Act 2023; NSE circular FA56129 / Zerodha bulletin Apr 2023
+stt,futures,sell,turnover,0.02,2024-10-01,2026-03-31,high,Finance (No.2) Act 2024; NSE/FATAX/63809
+stt,futures,sell,turnover,0.05,2026-04-01,,high,Finance Act 2026; NSE circular FATAX73524
+stt,options,sell,notional,0.017,2004-10-01,2008-05-31,medium,STT on strike+premium (notional) before Jun 2008; Zerodha TradingQnA STT history
+stt,options,sell,premium,0.017,2008-06-01,2016-05-31,high,Finance Act 2008
+stt,options,sell,premium,0.05,2016-06-01,2023-03-31,high,Finance Act 2016
+stt,options,sell,premium,0.0625,2023-04-01,2024-09-30,high,Finance Act 2023
+stt,options,sell,premium,0.1,2024-10-01,2026-03-31,high,Finance (No.2) Act 2024; NSE/FATAX/63809
+stt,options,sell,premium,0.15,2026-04-01,,high,Finance Act 2026; NSE circular FATAX73524
+stt,options_exercise,buy,settlement_value,0.01,2004-10-01,2005-05-31,medium,Zerodha TradingQnA STT history
+stt,options_exercise,buy,settlement_value,0.0133,2005-06-01,2006-05-31,medium,Zerodha TradingQnA STT history
+stt,options_exercise,buy,settlement_value,0.017,2006-06-01,2008-05-31,medium,Zerodha TradingQnA STT history
+stt,options_exercise,buy,settlement_value,0.125,2008-06-01,2016-05-31,high,Finance Act 2008 (on settlement price x qty)
+stt,options_exercise,buy,intrinsic_value,0.125,2016-06-01,2026-03-31,high,Finance Act 2016 (on intrinsic value); NSE/FATAX/63809
+stt,options_exercise,buy,intrinsic_value,0.15,2026-04-01,,high,Finance Act 2026; NSE circular FATAX73524
+exchange_txn,equity,both,turnover,0.0035,2000-01-01,2009-09-30,low,NSE Rs 3.5 per lakh before Oct 2009 (Business Standard 8 Sep 2009); earlier years assumed same
+exchange_txn,equity,both,turnover,0.00325,2009-10-01,2020-12-31,medium,NSE top-slab Rs 3.25 per lakh (Business Standard Sep 2009; 'existing' column of NSE/FA/46730)
+exchange_txn,equity,both,turnover,0.00345,2021-01-01,2023-03-31,high,NSE/FA/46730 (top slab Rs 3.45 per lakh)
+exchange_txn,equity,both,turnover,0.00325,2023-04-01,2024-03-31,high,NSE/FA/56129
+exchange_txn,equity,both,turnover,0.00322,2024-04-01,2024-09-30,high,NSE/FA/61137
+exchange_txn,equity,both,turnover,0.00297,2024-10-01,,high,NSE flat rate after SEBI true-to-label circular (Zerodha bulletin Oct 2024)
+exchange_txn,futures,both,turnover,0.002,2000-06-12,2009-09-30,low,NSE Rs 2 per lakh F&O before Oct 2009 (Business Standard 8 Sep 2009); earlier years assumed same
+exchange_txn,futures,both,turnover,0.0019,2009-10-01,2020-12-31,medium,NSE top-slab Rs 1.90 per lakh ('existing' column of NSE/FA/46730)
+exchange_txn,futures,both,turnover,0.002,2021-01-01,2023-03-31,high,NSE/FA/46730
+exchange_txn,futures,both,turnover,0.0019,2023-04-01,2024-03-31,high,NSE/FA/56129
+exchange_txn,futures,both,turnover,0.00188,2024-04-01,2024-09-30,high,NSE/FA/61137
+exchange_txn,futures,both,turnover,0.00173,2024-10-01,,high,NSE flat rate (Zerodha bulletin Oct 2024)
+exchange_txn,options,both,premium,0.05,2000-06-04,2020-12-31,low,NSE Rs 50 per lakh of premium ('existing' column of NSE/FA/46730); start date of this level not found - assumed for all earlier years (options charged on premium since 2005)
+exchange_txn,options,both,premium,0.053,2021-01-01,2023-03-31,high,NSE/FA/46730
+exchange_txn,options,both,premium,0.05,2023-04-01,2024-03-31,high,NSE/FA/56129
+exchange_txn,options,both,premium,0.0495,2024-04-01,2024-09-30,high,NSE/FA/61137
+exchange_txn,options,both,premium,0.03503,2024-10-01,,high,NSE flat rate (Zerodha bulletin Oct 2024)
+ipft,equity,both,turnover,0.0001,2023-04-01,,high,NSE/FA/56129 (Rs 10 per crore)
+ipft,futures,both,turnover,0.0001,2023-04-01,,high,NSE/FA/56129 (Rs 10 per crore)
+ipft,options,both,premium,0.0005,2023-04-01,,high,NSE/FA/56129 (Rs 50 per crore of premium)
+sebi_fee,all,both,turnover_or_premium,0.0002,2000-01-01,2017-03-31,low,Rs 20 per crore until the Jan 2017 SEBI board cut (SEBI board memo Mar 2019); level before 2014-15 not confirmed
+sebi_fee,all,both,turnover_or_premium,0.00015,2017-04-01,2019-03-31,medium,Rs 15 per crore (SEBI board 14 Jan 2017; NSE/FA/34501)
+sebi_fee,all,both,turnover_or_premium,0.0001,2019-04-01,2020-05-31,high,Rs 10 per crore (SEBI notification 22 Mar 2019; NSE/FA/40632)
+sebi_fee,all,both,turnover_or_premium,0.00005,2020-06-01,2021-03-31,high,50% cut Jun 2020-Mar 2021 (SEBI press release 27 Apr 2020)
+sebi_fee,all,both,turnover_or_premium,0.0001,2021-04-01,,high,Rs 10 per crore (back to full rate after Mar 2021)
+stamp_duty,equity_delivery,buy,turnover,0.015,2020-07-01,,high,Uniform stamp duty (Indian Stamp Act amendment; Zerodha bulletin 1 Jul 2020)
+stamp_duty,equity_intraday,buy,turnover,0.003,2020-07-01,,high,Uniform stamp duty
+stamp_duty,futures,buy,turnover,0.002,2020-07-01,,high,Uniform stamp duty
+stamp_duty,options,buy,premium,0.003,2020-07-01,,high,Uniform stamp duty
+stamp_duty,equity_delivery,both,turnover,0.01,2000-01-01,2020-06-30,low,Before Jul 2020 stamp duty was set by the client's state; Maharashtra-style rate used as an approximation
+stamp_duty,equity_intraday,both,turnover,0.002,2000-01-01,2020-06-30,low,state-dependent before Jul 2020; approximation
+stamp_duty,futures,both,turnover,0.002,2000-01-01,2020-06-30,low,state-dependent before Jul 2020; approximation
+stamp_duty,options,both,premium,0.002,2000-01-01,2020-06-30,low,state-dependent before Jul 2020; approximation
+tax_on_charges,all,both,brokerage+exchange+sebi,5.0,2000-01-01,2003-05-13,medium,service tax 5%
+tax_on_charges,all,both,brokerage+exchange+sebi,8.0,2003-05-14,2004-09-09,medium,service tax 8%
+tax_on_charges,all,both,brokerage+exchange+sebi,10.2,2004-09-10,2006-04-17,medium,service tax 10% + 2% education cess
+tax_on_charges,all,both,brokerage+exchange+sebi,12.24,2006-04-18,2007-05-10,medium,service tax 12% + 2% cess
+tax_on_charges,all,both,brokerage+exchange+sebi,12.36,2007-05-11,2009-02-23,medium,service tax 12% + 3% cess
+tax_on_charges,all,both,brokerage+exchange+sebi,10.3,2009-02-24,2012-03-31,medium,service tax 10% + 3% cess
+tax_on_charges,all,both,brokerage+exchange+sebi,12.36,2012-04-01,2015-05-31,medium,service tax 12% + 3% cess
+tax_on_charges,all,both,brokerage+exchange+sebi,14.0,2015-06-01,2015-11-14,medium,service tax 14%
+tax_on_charges,all,both,brokerage+exchange+sebi,14.5,2015-11-15,2016-05-31,medium,service tax 14% + 0.5% Swachh Bharat cess
+tax_on_charges,all,both,brokerage+exchange+sebi,15.0,2016-06-01,2017-06-30,medium,service tax 14% + SBC 0.5% + KKC 0.5%
+tax_on_charges,all,both,brokerage+exchange+sebi,18.0,2017-07-01,,high,GST 18%

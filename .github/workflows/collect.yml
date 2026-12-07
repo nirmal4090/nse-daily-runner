@@ -1,0 +1,94 @@
+name: Collect NSE daily files
+
+# Data is stored only in a private Hugging Face dataset (HF_TOKEN secret). This repo holds code only.
+on:
+  schedule:
+    # Weekdays around 9:23 AM America/New_York time = 7:30 PM IST in winter, 6:30 PM IST in summer.
+    # Cron is UTC only, so both 13:23 and 14:23 UTC are listed and the gate job keeps the one that is 9 AM in New York.
+    # Late files from a session are picked up by the next run's 7-day gap-fill.
+    # Off the top of the hour: GitHub delays or drops many :00 schedules when it is busy.
+    - cron: "23 13 * * 1-5"   # ~9:23 AM EDT (summer)
+    - cron: "23 14 * * 1-5"   # ~9:23 AM EST (winter)
+    # Catch-up runs in case GitHub starts the morning run very late or skips it; collect.py skips
+    # files it already has, so a repeat run only fills what is missing.
+    - cron: "41 17 * * 1-5"   # ~12:41 PM EST / 1:41 PM EDT
+    - cron: "41 21 * * 1-5"   # ~4:41 PM EST / 5:41 PM EDT
+  workflow_dispatch:
+    inputs:
+      date:
+        description: "Session date YYYY-MM-DD (blank = today IST)"
+        required: false
+      days:
+        description: "Earlier weekdays to gap-fill"
+        required: false
+        default: "7"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: collect
+  cancel-in-progress: false
+
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    outputs:
+      run: ${{ steps.g.outputs.run }}
+    steps:
+      - id: g
+        run: |
+          # Keep the cron that is 9 AM in New York today (offset -0400 summer, -0500 winter); works even if GitHub starts it late.
+          off=$(TZ=America/New_York date +%z)
+          want="23 14 * * 1-5"; [ "$off" = "-0400" ] && want="23 13 * * 1-5"
+          sch="${{ github.event.schedule }}"
+          case "$sch" in "23 13 * * 1-5"|"23 14 * * 1-5") main=1 ;; *) main=0 ;; esac
+          # Manual runs and catch-up crons always run; of the two morning crons keep the one that is 9 AM in New York.
+          if [ "${{ github.event_name }}" != "schedule" ] || [ $main = 0 ] || [ "$sch" = "$want" ]; then echo run=true; else echo run=false; fi >> "$GITHUB_OUTPUT"
+          echo "New York offset $off, keeping cron '$want', this run '${{ github.event.schedule }}'"
+  collect:
+    needs: gate
+    if: needs.gate.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
+      HF_REPO: ${{ vars.HF_REPO }}
+      DATE: ${{ github.event.inputs.date }}
+      DAYS: ${{ github.event.inputs.days || '7' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: Check HF_TOKEN
+        run: |
+          if [ -z "$HF_TOKEN" ]; then echo "::error::Add a Hugging Face Write token as the repo secret HF_TOKEN"; exit 1; fi
+      - name: Fetch recent status from Hugging Face
+        run: python hf_sync.py pull-status --days "$DAYS"
+      - name: Collect
+        run: |
+          args="--days $DAYS"
+          if [ -n "$DATE" ]; then args="$args --date $DATE"; fi
+          python collect.py $args
+      - name: FPI (FII) flows from NSDL
+        if: always()
+        run: |
+          have=$(python hf_sync.py fpi-have | tail -1)
+          python fpi.py --out fpi --from 2000-01 --skip $have
+          python hf_sync.py push-fpi
+      - name: FII/DII flows from Moneycontrol
+        if: always()
+        run: python hf_sync.py pull-mc && python mc_fiidii.py --out moneycontrol && python hf_sync.py push-mc || echo "::warning::Moneycontrol FII/DII not updated this run; the next run fills it (page keeps 30 sessions)"
+      - name: Build end-of-day option chains
+        if: always()
+        run: python chain.py --missing
+      - name: Upload to Hugging Face
+        if: always()
+        run: python hf_sync.py push data
+      - name: Remove lot-size files identical to the previous day
+        run: python hf_sync.py dedupe-lots || echo "::warning::lot-size dedupe skipped"
+      - name: India VIX combined series (uploaded to index_history/ on HF)
+        run: python vix.py
