@@ -50,7 +50,8 @@ def raw(path):
 
 
 def csv(text):
-    return pd.read_csv(io.StringIO(text), dtype=str, skipinitialspace=True)
+    # keep_default_na=False: NSE's series code "NA" (debt) is a real value, not a missing one; only empty cells are missing
+    return pd.read_csv(io.StringIO(text), dtype=str, skipinitialspace=True, keep_default_na=False, na_values=[""])
 
 
 # ---------- equity bhavcopy
@@ -163,6 +164,7 @@ def build(ds, y):
     st = {"dataset": ds, "year": y, "rows": 0, "days": len({j[0] for j in jobs}), "exact_duplicates_dropped": 0,
           "rows_sharing_a_key": 0, "sources": {}, "unreadable": []}
     key = {"cm": ["symbol", "series"], "delivery": ["symbol", "series"], "participant": ["kind", "client_type"]}[ds]
+    fixes = []
     for ymd, p, kind in jobs:
         try:
             t = raw(p)
@@ -177,6 +179,13 @@ def build(ds, y):
                 df[c] = df[c].astype("string").str.strip()
             elif c not in TEXT:
                 df[c] = pd.to_numeric(df[c].astype("string").str.replace(",", "").str.strip(), errors="coerce")
+        if "series" in df:   # log rows the old reader stored with an empty series (raw value "NA")
+            na = df[df.series == "NA"]
+            for _, r in na.iterrows():
+                fixes.append({"date": str(df.date.iloc[0]), "dataset": ds, "symbol": r.symbol, "field": "series",
+                              "old_value": "", "new_value": "NA", "evidence": "raw file holds the literal series code NA",
+                              "reason": "pandas read NSE series code NA as missing (reader fix keep_default_na=False)",
+                              "source_file": os.path.relpath(p, local)})
         n0 = len(df)
         df = df.drop_duplicates()
         st["exact_duplicates_dropped"] += n0 - len(df)
@@ -186,7 +195,14 @@ def build(ds, y):
         for k, v in df.source.value_counts().items():
             st["sources"][k] = st["sources"].get(k, 0) + int(v)
     w.close()
+    st["series_NA_restored"] = len(fixes)
     json.dump(st, open(f"{OUT}/{ds}/{ds}_{y}.json", "w"), indent=1)
+    if fixes:
+        os.makedirs(f"{OUT}/log", exist_ok=True)
+        pd.DataFrame(fixes).to_csv(f"{OUT}/log/{ds}_series_NA_{y}.csv", index=False)
+        api.upload_file(path_or_fileobj=f"{OUT}/log/{ds}_series_NA_{y}.csv", repo_id=rid, repo_type="dataset",
+                        path_in_repo=f"repair/03_output/correction_log/{ds}_series_NA_{y}.csv",
+                        commit_message=f"correction log {ds} {y}")
     api.upload_folder(repo_id=rid, repo_type="dataset", folder_path=f"{OUT}/{ds}", path_in_repo=f"{ds}_unified",
                       allow_patterns=[f"{ds}_{y}.parquet", f"{ds}_{y}.json"], commit_message=f"{ds}_unified {y}")
     print(json.dumps({**st, "unreadable": len(st["unreadable"])}))
