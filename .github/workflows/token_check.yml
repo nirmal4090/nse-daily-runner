@@ -7,6 +7,7 @@ jobs:
     runs-on: ubuntu-latest
     env:
       T: ${{ secrets.HF_TOKEN }}
+      B: ${{ secrets.RATES_INPUT_B64 }}
     steps:
       - run: |
           python3 - <<'P'
@@ -16,5 +17,7 @@ jobs:
           print("length", len(t), "after removing spaces/newlines", len(s), "lines", t.count("\n") + 1)
           print("starts with hf_:", s.startswith("hf_"), "| only letters/digits/_ :", bool(re.fullmatch(r"[A-Za-z0-9_]+", s)))
           print("non-ASCII chars:", sum(ord(c) > 127 for c in t), "| quotes:", sum(c in "\"'`" for c in t), "| has '=':", "=" in t, "| has 'Bearer':", "Bearer" in t)
+          b = "".join(os.environ.get("B", "").split())
+          print("RATES_INPUT_B64 length", len(b), "| looks like gzip base64:", b.startswith("H4sI"))
           P
       - run: pip install -q huggingface_hub && python3 -c "import os; from huggingface_hub import HfApi; print('HF login OK as', HfApi(token=''.join(os.environ['T'].split())).whoami()['type'])"
