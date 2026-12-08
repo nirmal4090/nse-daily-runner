@@ -84,7 +84,7 @@ def year(y):
             if len(d[2]) == 0 and (r.date, r.symbol, r.series) in early_keys:
                 rec["outcome"] = "in_early_2002_unlabelled_table"
             elif len(d[2]) == 0:
-                rec["outcome"] = "raw_delivery_file_not_parsed"
+                rec["outcome"] = "parsed_empty_file_symbol_in_text_not_in_table" if in_text else "absent_from_raw_delivery (one-quantity file)"
             elif len(same):
                 rec.update({"outcome": "present_in_raw_delivery", "delivery_traded_qty": same.traded_qty.iloc[0]})
             elif len(other):
@@ -130,6 +130,8 @@ def year(y):
             o = "flag_value_differs_from_raw (parsing)"
         elif t == rec["cm_volume_all_series"]:
             o = "equals_cm_volume_all_series"
+        elif rec["cm_volume_prev_session"] is not None and not pd.isna(rec["cm_volume_prev_session"]) and t == v + rec["cm_volume_prev_session"]:
+            o = "equals_cm_volume_this_plus_previous_session"
         elif t == rec["cm_volume_prev_session"]:
             o = "equals_cm_volume_previous_session"
         elif t == rec["cm_volume_next_session"]:
@@ -156,6 +158,13 @@ def year(y):
                 rec[f"match_{tag}"] = None; continue
             m = d[2].merge(cc[2][["symbol", "series", "volume"]], on=["symbol", "series"])
             rec[f"match_{tag}"] = round(float((m.traded_qty == m.volume).mean()), 4) if len(m) else None
+        pc = C.get(prev.get(day)) if prev.get(day) else None
+        sc = C.get(day)
+        if pc and sc:
+            v2 = sc[2][["symbol", "series", "volume"]].merge(pc[2][["symbol", "series", "volume"]], on=["symbol", "series"], how="left", suffixes=("", "_p"))
+            v2["vsum"] = v2.volume + v2.volume_p.fillna(0)
+            m = d[2].merge(v2, on=["symbol", "series"])
+            rec["match_prev_plus_same"] = round(float((m.traded_qty == m.vsum).mean()), 4) if len(m) else None
         dl.append(rec)
     pd.DataFrame(dl).to_csv(f"rc/qty_days_{y}.csv", index=False)
 
@@ -216,6 +225,7 @@ def summary():
         rec = {"sha256_prev": hashlib.sha256(open(fa, "rb").read()).hexdigest(), "sha256_this": hashlib.sha256(open(fb, "rb").read()).hexdigest(),
                "decompressed_identical": ba == bb, "bytes_prev": len(ba), "bytes_this": len(bb)}
         txt = bb.decode("latin-1")
+        rec["dates_in_prev_file"] = sorted(set(re.findall(r"\d{2}-[A-Za-z]{3}-\d{4}", ba.decode("latin-1"))))[:10]
         rec["dates_in_this_file"] = sorted(set(re.findall(r"\d{2}-[A-Za-z]{3}-\d{4}", txt)))[:10]
         try:
             u16 = bb.decode("utf-16-le", errors="ignore")
