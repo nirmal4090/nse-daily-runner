@@ -1,0 +1,18 @@
+name: Repair phase 5.2 - early-2002 delivery table
+on: workflow_dispatch
+permissions:
+  contents: read
+env:
+  HF_TOKEN: ${{ secrets.HF_TOKEN }}
+  HF_REPO: ${{ vars.HF_REPO || 'nirmal4090/nse-daily' }}
+  HF_HUB_DISABLE_PROGRESS_BARS: '1'
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.12'}
+      - run: pip install -r requirements.txt pyarrow
+      - run: python repair_delivery_2002.py
