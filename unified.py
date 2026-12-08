@@ -206,14 +206,15 @@ def build(ds, y):
     w.close()
     st["series_NA_restored"] = len(fixes)
     json.dump(st, open(f"{OUT}/{ds}/{ds}_{y}.json", "w"), indent=1)
-    if fixes:
+    from huggingface_hub import CommitOperationAdd
+    ops = [CommitOperationAdd(path_in_repo=f"{ds}_unified/{ds}_{y}.parquet", path_or_fileobj=path),
+           CommitOperationAdd(path_in_repo=f"{ds}_unified/{ds}_{y}.json", path_or_fileobj=f"{OUT}/{ds}/{ds}_{y}.json")]
+    if fixes:   # the correction log goes in the same commit as the data it explains
         os.makedirs(f"{OUT}/log", exist_ok=True)
         pd.DataFrame(fixes).to_csv(f"{OUT}/log/{ds}_series_NA_{y}.csv", index=False)
-        api.upload_file(path_or_fileobj=f"{OUT}/log/{ds}_series_NA_{y}.csv", repo_id=rid, repo_type="dataset",
-                        path_in_repo=f"repair/03_output/correction_log/{ds}_series_NA_{y}.csv",
-                        commit_message=f"correction log {ds} {y}")
-    api.upload_folder(repo_id=rid, repo_type="dataset", folder_path=f"{OUT}/{ds}", path_in_repo=f"{ds}_unified",
-                      allow_patterns=[f"{ds}_{y}.parquet", f"{ds}_{y}.json"], commit_message=f"{ds}_unified {y}")
+        ops.append(CommitOperationAdd(path_in_repo=f"repair/03_output/correction_log/{ds}_series_NA_{y}.csv",
+                                      path_or_fileobj=f"{OUT}/log/{ds}_series_NA_{y}.csv"))
+    api.create_commit(rid, repo_type="dataset", operations=ops, commit_message=f"{ds}_unified {y}")
     print(json.dumps({**st, "unreadable": len(st["unreadable"])}))
 
 
