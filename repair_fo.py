@@ -98,7 +98,8 @@ def year(y):
         m = df[(df.instr == instr) & (df.symbol == sym) & (df.exp_iso == ex)]
         if instr.startswith("OPT") and len(k) > 4:
             m = m[(m.strike - float(k[3])).abs() < 1e-6]
-            m = m[m.opt == k[4]]
+            # stock options were American until 2011 and NSE writes them CA/PA; the unified data maps them to CE/PE
+            m = m[(m.opt.str.upper().str[0] == k[4][0]).fillna(False)]
         row = {"date": r.date, "source_file": r.path, "source_sha256": sha, "record_key": r.record_key}
         if len(m) != 1:
             row.update({"raw_line_no": "", "classification": "unresolved", "correction_type": "quarantine",
@@ -106,7 +107,7 @@ def year(y):
             res["ohlc"].append(row); continue
         x = m.iloc[0]
         close_eq_settle = pd.notna(x.settle) and abs(x.close - x.settle) <= 0.005
-        row.update({"raw_line_no": int(x._line), "open": x.open, "high": x.high, "low": x.low, "close": x.close,
+        row.update({"raw_line_no": int(x._line), "raw_option_type": x.opt, "open": x.open, "high": x.high, "low": x.low, "close": x.close,
                     "settle": x.settle, "last": x["last"], "contracts": x.contracts, "close_equals_settle": close_eq_settle})
         if instr.startswith("FUT") and close_eq_settle:
             row.update({"classification": "legitimate_exception", "correction_type": "documented_exception", "reason": FUT_RULE})
