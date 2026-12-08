@@ -35,6 +35,7 @@ CONTRACT = re.compile(r"^(FUT|OPT)[A-Z]{3}$")
 L_FUT = "documented_exception:futures_close_is_settlement_price"
 L_HOL = "documented_exception:holiday_adjusted_expiry"
 L_FF = "unresolved_source_instrument_code"
+L_TWIN = "info:zero_placeholder_sharing_contract_key"
 HOLIDAY = {"2005-07-29": "2005-07-28", "2008-11-28": "2008-11-27"}
 Q_EXPIRY = ("2002-09-27", "2002-09-26", "history/2002/fo_bhav/fo_bhav_20020927.csv.zip")
 
@@ -168,9 +169,11 @@ def build(y):
         dup = df.duplicated(VALUE_COLS)
         n_dup = int(dup.sum())
         df = df[~dup]
+        # all-zero rows that share a contract key with a real row (57 FF rows in the 2003-10-01 file) are KEPT:
+        # the owner asked to preserve the mixed XX/FF values; they are labelled, not dropped
         twin = df.duplicated(KEY, keep=False) & (df[PRICE].fillna(0) == 0).all(axis=1)
-        n_twin = int(twin.sum())
-        df = df[~twin]
+        n_twin = 0
+        counts[("ALL", "zero_placeholder_rows_kept")] += int(twin.sum())
         lines = list(zip(df.source_path, df.raw_line))
         # labels (kept rows)
         lab = pd.Series([""] * len(df), index=df.index, dtype="object")
@@ -178,6 +181,7 @@ def build(y):
         lab[ff] = L_FF
         exm = pd.Series([k in exkeys for k in lines], index=df.index)
         lab[exm] = (lab[exm] + ";" + L_FUT).str.strip(";")
+        lab[twin] = (lab[twin] + ";" + L_TWIN).str.strip(";")
         if day in HOLIDAY:
             hm = df.expiry.astype(str).eq(HOLIDAY[day])
             lab[hm] = (lab[hm] + ";" + L_HOL).str.strip(";")
