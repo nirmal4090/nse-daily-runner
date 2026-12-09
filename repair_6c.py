@@ -726,5 +726,34 @@ def register():
     print(f"register: {len(new)} P6C entries, {len(reg)} total")
 
 
+def press_text():
+    """Layout-preserving text (pdftotext -layout) for every downloaded release; OCR (tesseract) when a page has no text layer."""
+    import subprocess
+    local = dl("/tmp/pt", [f"{HF}/press/pdf/*.pdf"])
+    pdfs = sorted(glob.glob(f"{local}/{HF}/press/pdf/*.pdf"))
+    os.makedirs(f"{OUT}/press/layout", exist_ok=True)
+    st = Counter()
+    for p in pdfs:
+        name = os.path.basename(p)[:-4]
+        out = f"{OUT}/press/layout/{name}.txt"
+        subprocess.run(["pdftotext", "-layout", p, out], capture_output=True)
+        txt = open(out, encoding="utf-8", errors="replace").read() if os.path.exists(out) else ""
+        hdr = re.search(r"(S&P CNX Nifty|CNX Nifty|Nifty 50|NIFTY 50)", txt)
+        rows = re.search(r"(?m)^\s*1[.)]?\s+[A-Z][A-Za-z]", txt)
+        if hdr and not rows:
+            tmp = f"/tmp/ocr_{name}"
+            subprocess.run(["pdftoppm", "-r", "300", "-png", p, tmp], capture_output=True)
+            ocr = []
+            for img in sorted(glob.glob(tmp + "*.png")):
+                r = subprocess.run(["tesseract", img, "-", "--psm", "6"], capture_output=True, text=True)
+                ocr.append(r.stdout)
+            open(f"{OUT}/press/layout/{name}.ocr.txt", "w").write("\n".join(ocr))
+            st["ocr"] += 1
+        st["layout"] += 1
+    files = sorted(glob.glob(f"{OUT}/press/layout/*"))
+    commit(files, "phase 6C: layout text and OCR of press releases")
+    print(json.dumps(dict(st)))
+
+
 if __name__ == "__main__":
-    {"labels": labels, "completeness": completeness, "symbols": symbols, "factors": factors, "adjusted": adjusted, "validate": validate, "press": press, "manifest": manifest, "register": register}[sys.argv[1]]()
+    {"labels": labels, "completeness": completeness, "symbols": symbols, "factors": factors, "adjusted": adjusted, "validate": validate, "press": press, "manifest": manifest, "register": register, "press_text": press_text}[sys.argv[1]]()
