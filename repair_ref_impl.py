@@ -495,7 +495,7 @@ def validate():
             bad["vix"] += (r["label"] == "documented_exception:rounding_0.01") != (d <= 0.0100001)
         elif r["dataset"] == "NIFTY_IT":
             o, hi, lo, c = (num(x) for x in f[1:5])
-            bad["nifty_it"] += not (c < lo and c * 5 < o)
+            bad["nifty_it"] += (r["label"] == "quarantine:index_history_scale_inconsistency") != (c < lo and c * 5 < o)
     for k in ("line", "not_computed", "vix", "nifty_it"):
         check(f"index_{k}_verified", bad[k] == 0, bad[k])
     # NIFTY_IT: the 194 are exactly the scale-inconsistent rows in the raw history
