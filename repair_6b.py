@@ -6,8 +6,7 @@
   python repair_6b.py probe   reachability of NSE / Nifty Indices public sources (evidence only; status and row counts)
 Outputs: repair/06b_audit/ (one commit per job). Raw files and unified data are not changed. Logs print counts only.
 """
-import glob, hashlib, io, json, os, sys, time
-from collections import Counter
+import glob, hashlib, json, os, sys, time
 from fractions import Fraction
 import pandas as pd
 from huggingface_hub import snapshot_download, CommitOperationAdd
@@ -79,7 +78,6 @@ def cm():
     fc = fl[fl.dataset == "cm_bhav"].copy()
     fc[["symbol", "series"]] = fc.record_key.str.split("|", n=1, expand=True)
     x = fc.merge(df, on=["date", "symbol", "series"], how="left", suffixes=("_flag", ""))
-    other_series = set(zip(df.symbol, df.date))
 
     def cls(r):
         if pd.isna(r.close):
@@ -113,7 +111,7 @@ def cm():
                       "index_flag_dates": fi.record_key.value_counts().astype(int).to_dict()}
 
     # 3. symbol changes and ISIN changes (ISIN published from July 2011)
-    e = df[(df.isin.fillna("") != "") & (df.series == "EQ")][["date", "symbol", "isin"]]
+    e = df[(df["isin"].fillna("") != "") & (df.series == "EQ")][["date", "symbol", "isin"]]
     first_last = e.groupby(["isin", "symbol"]).date.agg(["min", "max"]).reset_index()
     multi = first_last[first_last.groupby("isin").symbol.transform("nunique") > 1].sort_values(["isin", "min"])
     ch = []
@@ -125,7 +123,7 @@ def cm():
     sc = pd.DataFrame(ch)
     sc.to_csv(f"{OUT}/symbol_changes_by_isin.csv", index=False)
     fl2 = e.groupby(["symbol", "isin"]).date.agg(["min", "max"]).reset_index()
-    im = fl2[fl2.groupby("symbol").isin.transform("nunique") > 1].sort_values(["symbol", "min"])
+    im = fl2[fl2.groupby("symbol")["isin"].transform("nunique") > 1].sort_values(["symbol", "min"])
     ic = []
     for sym, gg in im.groupby("symbol"):
         rows = gg.to_dict("records")
@@ -137,7 +135,7 @@ def cm():
         icd["base_adjusted_on_new_first"] = [(s, d) in evk for s, d in zip(icd.symbol, icd.new_first)]
     icd.to_csv(f"{OUT}/isin_changes_by_symbol.csv", index=False)
     files += [f"{OUT}/symbol_changes_by_isin.csv", f"{OUT}/isin_changes_by_symbol.csv"]
-    out["symbol_isin"] = {"eq_rows_with_isin": len(e), "isins_with_more_than_one_symbol": int(multi.isin.nunique()),
+    out["symbol_isin"] = {"eq_rows_with_isin": len(e), "isins_with_more_than_one_symbol": int(multi["isin"].nunique()),
                           "symbol_changes": len(sc), "symbol_changes_overlapping_dates": int(sc.overlap.sum()) if len(sc) else 0,
                           "symbols_with_isin_change": int(im.symbol.nunique()), "isin_changes": len(icd),
                           "isin_change_with_base_adjustment_same_day": int(icd.base_adjusted_on_new_first.sum()) if "base_adjusted_on_new_first" in icd else 0}
@@ -198,8 +196,8 @@ def fo():
     for sym, exp in EARLY:
         s = sp[sp.symbol == sym]
         c = cm[(cm.symbol == sym) & (cm.series == "EQ")].sort_values("date")
-        isins = sorted(set(c.isin.dropna()) - {""})
-        same_isin_other = sorted(set(cm[cm.isin.isin(isins) & (cm.symbol != sym)].symbol)) if isins else []
+        isins = sorted(set(c["isin"].dropna()) - {""})
+        same_isin_other = sorted(set(cm[cm["isin"].isin(isins) & (cm.symbol != sym)].symbol)) if isins else []
         ev.append({"symbol": sym, "labelled_expiry": exp, "fo_spells": "|".join(f"{a}..{b}" for a, b in zip(s.start, s.end)),
                    "cm_eq_first": c.date.min() if len(c) else "", "cm_eq_last": c.date.max() if len(c) else "",
                    "cm_rows_after_fo_end": int((c.date > s.end.max()).sum()) if len(s) and len(c) else "",
