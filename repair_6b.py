@@ -262,5 +262,109 @@ def probe():
     print(json.dumps({k: {kk: vv for kk, vv in v.items() if kk != "sha256"} if isinstance(v, dict) else v for k, v in res.items()}))
 
 
+def ca_fetch():
+    """NSE corporate actions (equities), month by month 2000-01 .. now. Evidence copy under repair/06b_audit/sources/."""
+    import requests
+    s = requests.Session()
+    s.headers.update({"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126 Safari/537.36",
+                      "Accept": "application/json, text/plain, */*", "Accept-Language": "en-US,en;q=0.9",
+                      "Referer": "https://www.nseindia.com/companies-listing/corporate-filings-actions"})
+
+    def warm():
+        s.get("https://www.nseindia.com/", timeout=30)
+        time.sleep(2)
+    warm()
+    os.makedirs(f"{OUT}/sources/nse_corporate_actions", exist_ok=True)
+    now = pd.Timestamp.utcnow()
+    allrec, status, files = [], {}, []
+    for y in range(2000, now.year + 1):
+        yrec = []
+        for mth in range(1, 13):
+            a = pd.Timestamp(y, mth, 1)
+            if a > now.tz_localize(None):
+                break
+            b = a + pd.offsets.MonthEnd(0)
+            u = (f"https://www.nseindia.com/api/corporates-corporateActions?index=equities&from_date={a:%d-%m-%Y}&to_date={b:%d-%m-%Y}")
+            j = None
+            for attempt in range(4):
+                try:
+                    r = s.get(u, timeout=40)
+                    if r.status_code == 200:
+                        j = r.json()
+                        break
+                    warm()
+                except Exception:
+                    time.sleep(5 * (attempt + 1))
+                    warm()
+            status[f"{y}-{mth:02d}"] = len(j) if isinstance(j, list) else "failed"
+            if isinstance(j, list):
+                yrec += j
+            time.sleep(1.5)
+        p = f"{OUT}/sources/nse_corporate_actions/{y}.json"
+        json.dump(yrec, open(p, "w"))
+        files.append(p)
+        allrec += yrec
+    ca = pd.DataFrame(allrec)
+    ca.to_csv(f"{OUT}/sources/nse_corporate_actions/all.csv", index=False)
+    files.append(f"{OUT}/sources/nse_corporate_actions/all.csv")
+    meta = {"retrieved_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "endpoint": "nseindia.com/api/corporates-corporateActions?index=equities",
+            "records": len(ca), "months_failed": [k for k, v in status.items() if v == "failed"], "records_by_year": {},
+            "columns": list(ca.columns), "sha256": {os.path.basename(f): hashlib.sha256(open(f, "rb").read()).hexdigest() for f in files}}
+    if len(ca) and "exDate" in ca:
+        ex = pd.to_datetime(ca.exDate, format="%d-%b-%Y", errors="coerce")
+        meta["records_by_year"] = ex.dt.year.value_counts().sort_index().astype(int).to_dict()
+        meta["exdate_unparsed"] = int(ex.isna().sum())
+    json.dump(meta, open(f"{OUT}/sources/nse_corporate_actions/meta.json", "w"), indent=1, default=str)
+    files.append(f"{OUT}/sources/nse_corporate_actions/meta.json")
+    commit(files, "phase 6B audit: NSE corporate actions history (evidence copy)")
+    print(json.dumps({k: v for k, v in meta.items() if k not in ("sha256", "columns")}, default=str))
+
+
+def ca_match():
+    """Cross-source: NSE base-price adjustments in the bhavcopy vs NSE corporate-action records (same symbol, ex-date)."""
+    local = dl("/tmp/cam", [f"{HF}/cm_base_price_adjustments.csv", f"{HF}/cm_extreme_moves_classified.csv", f"{HF}/sources/nse_corporate_actions/all.csv"])
+    ev = pd.read_csv(f"{local}/{HF}/cm_base_price_adjustments.csv", dtype=str, keep_default_na=False)
+    ca = pd.read_csv(f"{local}/{HF}/sources/nse_corporate_actions/all.csv", dtype=str, keep_default_na=False)
+    ca["date"] = pd.to_datetime(ca.exDate, format="%d-%b-%Y", errors="coerce").dt.strftime("%Y-%m-%d")
+    subj = ca.groupby(["symbol", "date"]).subject.agg(lambda x: " || ".join(sorted(set(x)))).reset_index()
+    m = ev.merge(subj, on=["symbol", "date"], how="left")
+    m["ca_on_exdate"] = m.subject.notna()
+    low = m.subject.fillna("").str.lower()
+    m["ca_type"] = [("split" if "split" in s else "bonus" if "bonus" in s else "rights" if "rights" in s else "demerger" if "demerger" in s or "arrangement" in s
+                     else "dividend" if "dividend" in s else "other" if s else "none") for s in low]
+    m.to_csv(f"{OUT}/base_adjustments_vs_nse_ca.csv", index=False)
+    x = pd.read_csv(f"{local}/{HF}/cm_extreme_moves_classified.csv", dtype=str, keep_default_na=False)
+    xm = x.merge(subj, on=["symbol", "date"], how="left")
+    xm["ca_on_date"] = xm.subject.notna()
+    xm.to_csv(f"{OUT}/extreme_moves_vs_nse_ca.csv", index=False)
+    caf = ca[ca.date.notna()]
+    first_ca = caf.date.min()
+    covered = m.date >= first_ca
+    out = {"nse_ca_records": len(ca), "nse_ca_first_exdate": first_ca, "base_events": len(m), "base_events_in_ca_period": int(covered.sum()),
+           "base_events_matched_in_ca_period": int((m.ca_on_exdate & covered).sum()),
+           "match_by_kind": m[covered].groupby("kind").ca_on_exdate.agg(lambda s: f"{int(s.sum())}/{len(s)}").to_dict(),
+           "matched_ca_type": m[m.ca_on_exdate].ca_type.value_counts().astype(int).to_dict(),
+           "extreme_with_ca_same_day": int(xm.ca_on_date.sum()),
+           "extreme_with_ca_by_outcome": xm[xm.ca_on_date].outcome.value_counts().astype(int).to_dict()}
+    # NSE split/bonus records with no base adjustment in the bhavcopy (should be rare)
+    sb = caf[caf.subject.str.lower().str.contains("split|bonus", regex=True)]
+    evk = set(zip(ev.symbol, ev.date))
+    sb = sb.assign(base_adjusted=[(a, b) in evk for a, b in zip(sb.symbol, sb.date)])
+    sb.to_csv(f"{OUT}/nse_split_bonus_vs_base_adjustment.csv", index=False)
+    out["nse_split_bonus_records"] = len(sb)
+    out["nse_split_bonus_with_base_adjustment"] = int(sb.base_adjusted.sum())
+    xm["move"] = pd.to_numeric(xm.move_vs_prev_close, errors="coerce")
+    sl = xm.subject.fillna("").str.lower()
+    xm["ca_split_bonus"] = sl.str.contains("split|bonus", regex=True)
+    out["extreme_down_with_split_bonus"] = int((xm.ca_split_bonus & (xm.move < 0)).sum())
+    out["extreme_with_split_bonus_by_outcome"] = xm[xm.ca_split_bonus].outcome.value_counts().astype(int).to_dict()
+    out["base_events_consecutive_session_matched"] = f"{int((m.ca_on_exdate & (m.gap_sessions.astype(float) == 1)).sum())}/{int((m.gap_sessions.astype(float) == 1).sum())}"
+    xm.to_csv(f"{OUT}/extreme_moves_vs_nse_ca.csv", index=False)
+    json.dump(out, open(f"{OUT}/ca_match_summary.json", "w"), indent=1, default=str)
+    commit([f"{OUT}/base_adjustments_vs_nse_ca.csv", f"{OUT}/extreme_moves_vs_nse_ca.csv", f"{OUT}/nse_split_bonus_vs_base_adjustment.csv",
+            f"{OUT}/ca_match_summary.json"], "phase 6B audit: base-price adjustments vs NSE corporate actions")
+    print(json.dumps(out, default=str))
+
+
 if __name__ == "__main__":
-    {"cm": cm, "fo": fo, "probe": probe}[sys.argv[1]]()
+    {"cm": cm, "fo": fo, "probe": probe, "ca_fetch": ca_fetch, "ca_match": ca_match}[sys.argv[1]]()
