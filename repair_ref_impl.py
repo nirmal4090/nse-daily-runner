@@ -114,7 +114,7 @@ def implement():
         by_sym[r["symbol"]].append(r)
     closures = {"2005-07-28": "NSE closed (Mumbai floods); expiry held 2005-07-29",
                 "2008-11-27": "NSE closed (Mumbai attacks); expiry held 2008-11-28"}
-    p4 = [r for r in rows(f"{local}/{P4Q}") if r["label"] == "unresolved_expiry_before_trade_date"]
+    p4 = [r for r in rows(f"{local}/{P4Q}") if r["quarantine_reason"] == "unresolved_expiry_before_trade_date"]
     p4c = Counter((r["symbol"], r["expiry"]) for r in p4)
     p4d = defaultdict(set)
     for r in p4:
@@ -278,8 +278,15 @@ def implement():
     #  - total column differs from the sum of its components: <=2 rounding label, >100 quarantine that total field only
     allp = dl("/tmp/im", ["history/*/participant/*", "data/*/*/*/participant_*.csv"])
     import glob
-    shifted = sorted(os.path.relpath(f, allp) for f in glob.glob(f"{allp}/history/*/participant/*") + glob.glob(f"{allp}/data/*/*/*/participant_*.csv")
-                     if "future index long" in (text(f).splitlines() or [""])[0].lower())
+    def offset_layout(lines):
+        # a "Client Type" row that carries numbers: the header went into the title line and labels moved up one row
+        for x in lines:
+            f = [y.strip().strip('"') for y in x.split(",")]
+            if re.match(r"client[_ ]type$", f[0], re.I) and len(f) > 1 and num(f[1]) is not None:
+                return True
+        return False
+    allfiles = sorted(os.path.relpath(f, allp) for f in glob.glob(f"{allp}/history/*/participant/*") + glob.glob(f"{allp}/data/*/*/*/participant_*.csv"))
+    shifted = [p for p in allfiles if offset_layout(text(f"{allp}/{p}").splitlines())]
     plab, pq = [], []
     pcache = {}
 
@@ -301,7 +308,7 @@ def implement():
         lines = pcache[p]
         sline = lines[n - 1]
         rec = {"path": p, "date": r["date"], "kind": r["kind"], "raw_line": n, "client_type": r["client_type"],
-               "source_line": sline, "source_sha256": src(p)}
+               "source_line": sline, "source_sha256": src(p), "flagged": "True"}
         if p in shifted:
             rec.update(total_long="", sum_long="", total_short="", sum_short="", diff_long="", diff_short="",
                        label="quarantine:participant_row_labels_offset", quarantined_fields="all", components_available="False",
@@ -329,15 +336,27 @@ def implement():
         else:
             rec.update(label="unresolved", quarantined_fields="", components_available="True", reason="total off by 3-100")
         plab.append(rec)
+    flagged_keys = {(r["path"], r["raw_line"]) for r in plab}
+    extra = 0
+    for p in shifted:
+        lines = text(f"{allp}/{p}").splitlines()
+        for i, x in enumerate(lines, 1):
+            f0 = x.split(",")[0].strip().strip('"')
+            if re.match(r"^(client[_ ]type|client|dii|fii|pro|total)$", f0, re.I) and (p, i) not in flagged_keys:
+                pq.append({"path": p, "date": re.search(r"(\d{8})", p).group(1) if re.search(r"(\d{8})", p) else "", "kind": "oi" if "_oi" in p else "vol",
+                           "raw_line": i, "client_type": f0, "source_line": x, "source_sha256": sha(f"{allp}/{p}"),
+                           "label": "quarantine:participant_row_labels_offset", "quarantined_fields": "all", "components_available": "False",
+                           "reason": "same offset layout as the flagged rows (found by a full scan; not in the original flags)", "flagged": "False"})
+                extra += 1
     pcols = ["path", "date", "kind", "raw_line", "client_type", "source_line", "source_sha256", "total_long", "sum_long", "total_short",
-             "sum_short", "diff_long", "diff_short", "label", "quarantined_fields", "components_available", "reason"]
+             "sum_short", "diff_long", "diff_short", "label", "quarantined_fields", "components_available", "reason", "flagged"]
     files.append(write("participant_labels.csv", plab, pcols))
     files.append(write("participant_quarantine_log.csv", pq, pcols))
     summary["participant"] = {"flags": len(plab), "by_label": dict(Counter(r["label"] for r in plab)),
                               "quarantine_files": dict(Counter(r["path"] for r in pq)),
                               "quarantined_fields": dict(Counter(r["quarantined_fields"] for r in pq)),
                               "files_scanned_for_offset_layout": len(glob.glob(f"{allp}/history/*/participant/*") + glob.glob(f"{allp}/data/*/*/*/participant_*.csv")),
-                              "offset_layout_files": shifted}
+                              "offset_layout_files": shifted, "offset_rows_not_in_flags_quarantined": extra}
 
     # ---- expected counts (approved in the Phase 6A review) ----------------------------------------------------------
     got = {"holiday": oc["holiday_expiry_label"], "closure": oc["closure_adjusted_expiry"], "redated": oc["expiry_redated"],
@@ -361,7 +380,7 @@ def implement():
     print(json.dumps({"expected_vs_got": summary["expected_vs_got"], "unexplained_seen_after_expiry": summary["unexplained_seen_after_expiry"],
                       "expiry_outcomes": summary["expiries"]["primary_outcome"], "seen_after_by_accounting": summary["expiries"]["seen_after_by_accounting"],
                       "lots": summary["lots"], "index_by_label": summary["index"]["by_label"], "participant_by_label": summary["participant"]["by_label"],
-                      "offset_layout_files": len(summary["participant"]["offset_layout_files"])}, default=str))
+                      "offset_layout_files": len(summary["participant"]["offset_layout_files"]), "offset_rows_not_in_flags": extra}, default=str))
     if not ok:
         sys.exit("expected counts differ; nothing committed")
     commit(files, "phase 6A implementation: labels, quarantines, GSEC10 duplicate_removal, expiry overlap accounting")
@@ -430,7 +449,7 @@ def validate():
     keys = {(r["symbol"], r["expiry"]) for r in exr}
     check("redated_successor_exists", all(all((r["symbol"], s) in keys for s in r["successor_expiry"].split("|")) for r in red))
     sa = [r for r in exr if r["expiry"] <= sess[-1] and r["last_seen"] > r["expiry"]]
-    p4 = [r for r in csv.DictReader(open(f"{local}/{P4Q}")) if r["label"] == "unresolved_expiry_before_trade_date"]
+    p4 = [r for r in csv.DictReader(open(f"{local}/{P4Q}")) if r["quarantine_reason"] == "unresolved_expiry_before_trade_date"]
     p4k = defaultdict(set)
     for r in p4:
         p4k[(r["symbol"], r["expiry"])].add(r["date"])
@@ -511,7 +530,7 @@ def validate():
     pq = I("participant_quarantine_log.csv")
     for r in pl:
         lines = pc[r["path"]]
-        if "future index long" in lines[0].lower():
+        if any(re.match(r'^["\s]*client[_ ]type["\s]*,\s*"?[0-9]', x, re.I) for x in lines):
             tot = [x for x in lines if x.upper().startswith("TOTAL")]
             want = "quarantine:participant_row_labels_offset"
             pb["offset_wrong"] += not (r["label"] == want and len(tot) == 1 and set(tot[0].split(",")[1:]) <= {""})
@@ -542,8 +561,20 @@ def validate():
     check("participant_offset_layout_verified", pb["offset_wrong"] == 0, pb["offset_wrong"])
     check("participant_labels_recomputed", pb["label_wrong"] == 0, pb["label_wrong"])
     check("participant_quarantine_fields_recomputed", pb["quarantine_fields_wrong"] == 0, pb["quarantine_fields_wrong"])
-    check("participant_quarantine_log_equals_quarantine_labels",
-          {(r["path"], r["raw_line"]) for r in pq} == {(r["path"], r["raw_line"]) for r in pl if r["label"].startswith("quarantine")})
+    off = [r for r in pq if r["label"] == "quarantine:participant_row_labels_offset"]
+    offp = {r["path"] for r in off}
+    for p in offp:
+        if p not in pc:
+            pc[p] = raw_bytes_text(p).splitlines()
+    want_off = {(p, str(i)) for p in offp for i, x in enumerate(pc[p], 1)
+                if re.match(r'^["\s]*(client[_ ]type|client|dii|fii|pro|total)["\s]*,', x, re.I)}
+    check("participant_offset_files_fully_quarantined", want_off == {(r["path"], r["raw_line"]) for r in off})
+    check("participant_offset_source_lines_verified", all(pc[r["path"]][int(r["raw_line"]) - 1] == r["source_line"] for r in off))
+    check("participant_flagged_quarantine_in_log",
+          {(r["path"], r["raw_line"]) for r in pl if r["label"].startswith("quarantine")} <= {(r["path"], r["raw_line"]) for r in pq})
+    check("participant_log_only_offset_or_total", all(r["label"] in ("quarantine:participant_row_labels_offset", "quarantine:participant_total_mismatch") for r in pq))
+    res["participant_offset_files"] = len(offp)
+    res["participant_offset_rows_quarantined"] = len(off)
     check("participant_lines_verified", pb["line"] == 0, pb["line"])
     check("participant_components_kept", pb["components_missing"] == 0)
     check("participant_labels_unique", len({(r["path"], r["raw_line"]) for r in pl}) == len(pl))
