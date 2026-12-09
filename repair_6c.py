@@ -755,5 +755,79 @@ def press_text():
     print(json.dumps(dict(st)))
 
 
+def _layout_one(p, outdir):
+    import subprocess
+    name = os.path.basename(p)[:-4]
+    out = f"{outdir}/{name}.txt"
+    subprocess.run(["pdftotext", "-layout", p, out], capture_output=True)
+    txt = open(out, encoding="utf-8", errors="replace").read() if os.path.exists(out) else ""
+    if len(re.sub(r"\s", "", txt)) < 200:
+        tmp = f"/tmp/ocr_{name}"
+        subprocess.run(["pdftoppm", "-r", "300", "-png", p, tmp], capture_output=True)
+        ocr = [subprocess.run(["tesseract", img, "-", "--psm", "6"], capture_output=True, text=True).stdout for img in sorted(glob.glob(tmp + "*.png"))]
+        open(f"{outdir}/{name}.ocr.txt", "w").write("\n".join(ocr))
+        return True
+    return False
+
+
+def press_rest():
+    """Download the releases whose titles did not match the change filter (e.g. 'Corporate Adjustment' = demerger dummy inclusions), with layout text/OCR."""
+    import requests
+    local = dl("/tmp/pr", [f"{HF}/press/press_release_index.csv"])
+    idx = pd.read_csv(f"{local}/{HF}/press/press_release_index.csv", dtype=str, keep_default_na=False)
+    rest = idx[idx.index_change_title != "True"]
+    s = requests.Session()
+    s.headers.update({"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126 Safari/537.36"})
+    s.get("https://niftyindices.com/media", timeout=60)
+    os.makedirs(f"{OUT}/press/pdf_other", exist_ok=True)
+    os.makedirs(f"{OUT}/press/layout_other", exist_ok=True)
+    meta, st = [], Counter()
+    for r_ in rest.itertuples():
+        name = r_.url.rsplit("/", 1)[-1]
+        p = f"{OUT}/press/pdf_other/{name if name.lower().endswith('.pdf') else name + '.pdf'}"
+        code, ok = "", False
+        for attempt in range(3):
+            try:
+                rr = s.get(r_.url, timeout=60)
+                code = rr.status_code
+                if code == 200 and rr.content[:4] == b"%PDF":
+                    open(p, "wb").write(rr.content)
+                    ok = True
+                    break
+            except Exception as e:
+                code = type(e).__name__
+            time.sleep(3)
+        ocr = _layout_one(p, f"{OUT}/press/layout_other") if ok else False
+        st["downloaded" if ok else "failed"] += 1
+        st["ocr"] += ocr
+        meta.append({"url": r_.url, "title": r_.title, "release_date": r_.release_date, "http": code,
+                     "pdf": os.path.basename(p) if ok else "", "sha256": sha(p) if ok else "", "ocr": ocr})
+        time.sleep(1)
+    pd.DataFrame(meta).to_csv(f"{OUT}/press/other_releases.csv", index=False)
+    files = [f"{OUT}/press/other_releases.csv"] + sorted(glob.glob(f"{OUT}/press/pdf_other/*")) + sorted(glob.glob(f"{OUT}/press/layout_other/*"))
+    commit(files, "phase 6C: remaining Nifty Indices press releases (evidence)")
+    print(json.dumps(dict(st)))
+
+
+N50 = re.compile(r"(?:S&P\s+CNX\s+NIFTY|CNX\s+NIFTY|NIFTY\s*50|NIFTY)(?!\s*(?:50\s+)?(?:VALUE|EQUAL|NEXT|JUNIOR|MIDCAP|SMALLCAP|DIVIDEND|SHARIAH|ALPHA|LOW|HIGH|QUALITY|100|200|500|BANK|IT\b|INFRA|ENERGY|FMCG|PHARMA|FIN|AUTO|METAL|REALTY|MEDIA|PSU|PSE|PVT|COMMOD|CONSUM|MNC|SERV|TOTAL|LARGE|MID|ARBITRAGE|FUTURES|TR\b|PR\b|DOLLAR|USD|INDIA|INDICES|IPO|CPSE|GROWTH|DEFTY|INDEX FUTURES|EMERGE|SME|MICRO|ESG|MULTI|TARGET|G-?SEC|CORPORATE|AAA|REIT|RURAL|HOUSING|TRANSPORT|MOBILITY|NON|OIL|HEALTH|CHEMIC|CAPITAL|EV|DIGITAL|MANUFACT|TOURISM|DEFENCE|RAILWAY|WAVES|INTERNET|SHARIA))", re.I)
+
+
+def press_scan():
+    """Every occurrence of the Nifty 50 index name (any historical name) in every release, with context, for the membership curation."""
+    local = dl("/tmp/ps", [f"{HF}/press/layout/*", f"{HF}/press/layout_other/*"])
+    rows = []
+    for f in sorted(glob.glob(f"{local}/{HF}/press/layout*/*.txt")):
+        name = os.path.basename(f)[:-4]
+        t = re.sub(r"\s+", " ", open(f, encoding="utf-8", errors="replace").read())
+        hits = [m.start() for m in N50.finditer(t)]
+        kw = bool(re.search(r"exclud|includ|replac|dummy|demerg|spun", t, re.I))
+        rows.append({"file": os.path.relpath(f, f"{local}/{HF}/press"), "release": name.replace(".ocr", ""), "n50_hits": len(hits), "change_words": kw,
+                     "dummy": bool(re.search(r"dummy|spun[- ]off|temporar", t, re.I)),
+                     "context": " || ".join(t[max(0, h - 250):h + 350] for h in hits[:6])})
+    pd.DataFrame(rows).to_csv(f"{OUT}/press/nifty50_scan.csv", index=False)
+    commit([f"{OUT}/press/nifty50_scan.csv"], "phase 6C: Nifty 50 mentions scan of all press releases")
+    print(json.dumps({"files": len(rows), "with_hits": sum(r["n50_hits"] > 0 for r in rows)}))
+
+
 if __name__ == "__main__":
-    {"labels": labels, "completeness": completeness, "symbols": symbols, "factors": factors, "adjusted": adjusted, "validate": validate, "press": press, "manifest": manifest, "register": register, "press_text": press_text}[sys.argv[1]]()
+    {"labels": labels, "completeness": completeness, "symbols": symbols, "factors": factors, "adjusted": adjusted, "validate": validate, "press": press, "manifest": manifest, "register": register, "press_text": press_text, "press_rest": press_rest, "press_scan": press_scan}[sys.argv[1]]()
