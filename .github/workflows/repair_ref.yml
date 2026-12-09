@@ -1,0 +1,28 @@
+name: Repair phase 6A - reference, index, participant (read-only)
+on:
+  workflow_dispatch:
+    inputs:
+      tasks:
+        description: JSON list of tasks
+        default: '["register","index","participant"]'
+permissions:
+  contents: read
+env:
+  HF_TOKEN: ${{ secrets.HF_TOKEN }}
+  HF_REPO: ${{ vars.HF_REPO || 'nirmal4090/nse-daily' }}
+  HF_HUB_DISABLE_PROGRESS_BARS: '1'
+jobs:
+  task:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        task: ${{ fromJSON(inputs.tasks) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.12'}
+      - run: pip install -r requirements.txt pyarrow
+      - run: python repair_ref.py ${{ matrix.task }}
