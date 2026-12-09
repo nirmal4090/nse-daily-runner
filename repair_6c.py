@@ -9,7 +9,7 @@ Raw files and cm_unified are never written. Outputs: repair/06c/ (one commit per
   python repair_6c.py adjusted      cm_adjusted research series (raw columns kept, adjusted columns added)
   python repair_6c.py validate      independent re-derivation of every output (csv module / separate parser)
 """
-import csv, glob, hashlib, io, json, math, os, re, sys
+import csv, glob, hashlib, io, json, math, os, re, sys, time
 from collections import Counter, defaultdict
 import pandas as pd
 from huggingface_hub import snapshot_download, CommitOperationAdd
@@ -612,5 +612,63 @@ def validate():
         sys.exit(1)
 
 
+def press():
+    """Nifty Indices press-release archive: list, download index-change releases, extract text (evidence for index_membership)."""
+    import requests
+    from pypdf import PdfReader
+    s = requests.Session()
+    s.headers.update({"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126 Safari/537.36"})
+    r = s.get("https://niftyindices.com/media", timeout=60)
+    html = r.text
+    os.makedirs(f"{OUT}/press", exist_ok=True)
+    open(f"{OUT}/press/media_page.html", "w").write(html)
+    items = []
+    for m in re.finditer(r'<a[^>]+href="([^"]*Press_Release/[^"]+)"[^>]*>(.*?)</a>', html, re.I | re.S):
+        href, title = m.group(1), re.sub(r"<[^>]+>|\s+", " ", m.group(2)).strip()
+        url = href if href.startswith("http") else "https://niftyindices.com" + ("" if href.startswith("/") else "/") + href
+        dm = re.search(r"ind_prs(\d{2})(\d{2})(\d{4})", href)
+        items.append({"url": url, "title": title, "release_date": f"{dm.group(3)}-{dm.group(2)}-{dm.group(1)}" if dm else ""})
+    idx = pd.DataFrame(items).drop_duplicates("url")
+    pat = r"change|replace|inclusion|exclusion|reconstitut|rebalanc|maintenance|constituent"
+    idx["index_change_title"] = idx.title.str.contains(pat, case=False, regex=True)
+    sel = idx[idx.index_change_title]
+    texts, meta = [], []
+    for r_ in sel.itertuples():
+        name = r_.url.rsplit("/", 1)[-1]
+        p = f"{OUT}/press/pdf/{name if name.lower().endswith('.pdf') else name + '.pdf'}"
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        st, n50, txt = "", False, ""
+        for attempt in range(3):
+            try:
+                rr = s.get(r_.url, timeout=60)
+                st = rr.status_code
+                if st == 200 and rr.content[:4] == b"%PDF":
+                    open(p, "wb").write(rr.content)
+                    txt = "\n".join((pg.extract_text() or "") for pg in PdfReader(io.BytesIO(rr.content)).pages)
+                    break
+            except Exception as e:
+                st = type(e).__name__
+            time.sleep(3)
+        t = txt.upper()
+        n50 = bool(re.search(r"NIFTY ?50\b|S&P CNX NIFTY\b|CNX NIFTY\b(?! JUNIOR)|NIFTY INDEX\b", t))
+        meta.append({"url": r_.url, "title": r_.title, "release_date": r_.release_date, "http": st, "pdf": os.path.basename(p) if txt else "",
+                     "sha256": sha(p) if txt else "", "mentions_nifty50": n50, "chars": len(txt)})
+        if txt:
+            open(p[:-4] + ".txt", "w").write(txt)
+        time.sleep(1)
+    md = pd.DataFrame(meta)
+    idx.to_csv(f"{OUT}/press/press_release_index.csv", index=False)
+    md.to_csv(f"{OUT}/press/index_change_releases.csv", index=False)
+    files = [f"{OUT}/press/media_page.html", f"{OUT}/press/press_release_index.csv", f"{OUT}/press/index_change_releases.csv"] + \
+        sorted(glob.glob(f"{OUT}/press/pdf/*"))
+    sm = {"releases_listed": len(idx), "first": idx.release_date.replace("", None).min(), "last": idx.release_date.replace("", None).max(),
+          "index_change_titles": len(sel), "downloaded": int((md.pdf != "").sum()) if len(md) else 0,
+          "mention_nifty50": int(md.mentions_nifty50.sum()) if len(md) else 0, "by_year": sel.release_date.str[:4].value_counts().sort_index().astype(int).to_dict()}
+    json.dump(sm, open(f"{OUT}/press/summary.json", "w"), indent=1, default=str)
+    files.append(f"{OUT}/press/summary.json")
+    commit(files, "phase 6C: Nifty Indices press releases (index changes) evidence")
+    print(json.dumps(sm, default=str))
+
+
 if __name__ == "__main__":
-    {"labels": labels, "completeness": completeness, "symbols": symbols, "factors": factors, "adjusted": adjusted, "validate": validate}[sys.argv[1]]()
+    {"labels": labels, "completeness": completeness, "symbols": symbols, "factors": factors, "adjusted": adjusted, "validate": validate, "press": press}[sys.argv[1]]()
