@@ -91,6 +91,69 @@ def parse(text, day, path):
     return out.reindex(columns=COLS), n
 
 
+L_XLSX = "reader_fix:excel_container_mislabeled_csv_gz"
+
+
+def xlsx_bytes(p):
+    b = open(p, "rb").read()
+    return gzip.decompress(b) if p.endswith(".gz") else b
+
+
+def parse_xlsx(p, day, path):
+    """2022-08-08: NSE's sec_bhavdata_full delivered as an .xlsx inside .csv.gz. Read with openpyxl (values only);
+    raw_line = worksheet row number. Same columns and units as the CSV form."""
+    import openpyxl
+    wb = openpyxl.load_workbook(io.BytesIO(xlsx_bytes(p)), read_only=True, data_only=True)
+    ws = wb[wb.sheetnames[0]]
+    rows = [(i, ["" if c is None else str(c).strip() for c in r]) for i, r in enumerate(ws.iter_rows(values_only=True), 1)]
+    hi = next(k for k, (i, r) in enumerate(rows) if r and r[0].upper() == "SYMBOL")
+    hdr = rows[hi][1]
+    data = [(i, r) for i, r in rows[hi + 1:] if any(r)]
+    ix = {c: hdr.index(c) for c in ("SYMBOL", "SERIES", "TTL_TRD_QNTY", "DELIV_QTY", "DELIV_PER")}
+    out = pd.DataFrame({"symbol": [r[ix["SYMBOL"]] for _, r in data], "series": [r[ix["SERIES"]] for _, r in data],
+                        "traded_qty": [r[ix["TTL_TRD_QNTY"]] for _, r in data], "deliverable_qty": [r[ix["DELIV_QTY"]] for _, r in data],
+                        "deliverable_pct": [r[ix["DELIV_PER"]] for _, r in data], "raw_line": [i for i, _ in data]})
+    out["source"] = "nse_sec_bhavdata_full_xlsx"
+    out.insert(0, "date", pd.Timestamp(day).date())
+    out["source_path"], out["label"] = path, ""
+    for c in ("symbol", "series"):
+        out[c] = out[c].astype("string").str.strip()
+    for c in NUM:
+        out[c] = pd.to_numeric(out[c].astype("string").str.replace(",", "").str.strip(), errors="coerce")
+    out["raw_line"] = out.raw_line.astype("int64")
+    return out.reindex(columns=COLS), Counter({"data_rows": len(out), "excel_rows_added": len(out)}), wb.sheetnames[0]
+
+
+def xlsx_cells_xml(p):
+    """Independent reader for validation: the workbook XML read directly (zipfile + ElementTree, no openpyxl)."""
+    import xml.etree.ElementTree as ET
+    ns = {"m": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
+    z = zipfile.ZipFile(io.BytesIO(xlsx_bytes(p)))
+    ss = []
+    if "xl/sharedStrings.xml" in z.namelist():
+        for si in ET.fromstring(z.read("xl/sharedStrings.xml")).findall("m:si", ns):
+            ss.append("".join(t.text or "" for t in si.iter("{%s}t" % ns["m"])))
+    sheet = sorted(n for n in z.namelist() if n.startswith("xl/worksheets/sheet"))[0]
+    rows = {}
+    for r in ET.fromstring(z.read(sheet)).iter("{%s}row" % ns["m"]):
+        cells = {}
+        for c in r.findall("m:c", ns):
+            col = re.match(r"[A-Z]+", c.get("r")).group(0)
+            t, v = c.get("t"), c.find("m:v", ns)
+            if t == "s":
+                val = ss[int(v.text)]
+            elif t == "inlineStr":
+                val = "".join(x.text or "" for x in c.iter("{%s}t" % ns["m"]))
+            else:
+                val = v.text if v is not None else ""
+            cells[col] = (val or "").strip()
+        rows[int(r.get("r"))] = cells
+    hdr_row = min(k for k, v in rows.items() if v.get("A", "").upper() == "SYMBOL")
+    col_of = {v: k for k, v in rows[hdr_row].items()}
+    want = [col_of[c] for c in ("SYMBOL", "SERIES", "TTL_TRD_QNTY", "DELIV_QTY", "DELIV_PER")]
+    return {k: [v.get(c, "") for c in want] for k, v in rows.items() if k > hdr_row and any(v.values())}
+
+
 def schema():
     import pyarrow as pa
     f = {"date": pa.date32(), "raw_line": pa.int64()}
@@ -131,14 +194,17 @@ def build(y):
         fr = {"date": day, "source_path": rel, "sha256": h, "reference_sha256": man.get(rel, ""),
               "matches_reference": (man.get(rel) == h) if rel in man else "not_in_reference"}
         if is_xlsx(p):
-            fr["status"] = "excel_file_not_read (Phase 5 investigation)"
-            cnt["files_excel_not_read"] += 1
-            files.append(fr); continue
-        df, n = parse(unified.raw(p), day, rel)
+            df, n, sheet = parse_xlsx(p, day, rel)
+            df["label"] = L_XLSX
+            fr.update({"extraction": f"openpyxl read_only values; sheet '{sheet}'; raw_line = worksheet row",
+                       "xlsx_sha256": hashlib.sha256(xlsx_bytes(p)).hexdigest()})
+        else:
+            df, n = parse(unified.raw(p), day, rel)
         cnt.update({f"raw_{k}": v for k, v in n.items()})
         lab = pd.Series([""] * len(df), index=df.index, dtype="object")
+        lab[:] = df.label.fillna("").astype(str)
         dup = df.duplicated([c for c in COLS if c not in ("raw_line", "label")], keep=False)
-        lab[dup] = L_DUP
+        lab[dup] = (lab[dup] + ";" + L_DUP).str.strip(";")
         if day in TWO_SESSION:
             lab[:] = (lab + ";" + L_TWO).str.strip(";")
         keys = list(zip([day] * len(df), df.symbol.fillna(""), df.series.fillna("")))
@@ -202,11 +268,12 @@ def validate(y):
     res, bad = Counter(), []
     for ymd, p, _ in unified.jobs_for("delivery", local, y):
         rel = os.path.relpath(p, local)
-        if is_xlsx(p):
-            res["excel_files_skipped"] += 1; continue
-        text = unified.raw(p)
         raw = {}
-        if text.lstrip().startswith("SYMBOL"):
+        text = "" if is_xlsx(p) else unified.raw(p)
+        if is_xlsx(p):
+            raw = xlsx_cells_xml(p)
+            res["excel_rows_in_workbook"] += len(raw)
+        elif text.lstrip().startswith("SYMBOL"):
             rd = csv.reader(io.StringIO(text))
             hdr = [c.strip() for c in next(rd)]
             ix = {c: i for i, c in enumerate(hdr)}
@@ -238,18 +305,25 @@ def validate(y):
             for v, (f, cv) in zip(r, (("symbol", row.symbol), ("series", row.series), ("traded_qty", row.traded_qty),
                                       ("deliverable_qty", row.deliverable_qty), ("deliverable_pct", row.deliverable_pct))):
                 cs = "" if cv is None or (not isinstance(cv, str) and pd.isna(cv)) else str(cv)
-                ok = (v == cs) if f in ("symbol", "series") else ((num(v) is None and num(cs) is None) or
+                if f not in ("symbol", "series") and v.upper() in ("-", "") and cs == "":
+                    ok = True
+                else:
+                    ok = None
+                ok = ok if ok is not None else (v == cs) if f in ("symbol", "series") else ((num(v) is None and num(cs) is None) or
                                                                   (num(v) is not None and num(cs) is not None and abs(num(v) - num(cs)) < 1e-6))
                 res["cells_compared"] += 1
                 if not ok:
                     res["cells_different"] += 1
                     if len(bad) < 50:
                         bad.append((rel, row.raw_line, f"{f} differs"))
+    res["duplicate_keys_in_clean"] = int(clean.duplicated(["date", "symbol", "series"]).sum())
+    res["excel_rows_in_clean"] = int(clean.label.astype(str).str.contains(L_XLSX, regex=False).sum())
     du = f"{local}/delivery_unified/delivery_{y}.parquet"
     nu = pq.read_metadata(du).num_rows if os.path.exists(du) else None
     out = {"year": y, **res, "rows_reconcile": res["raw_rows"] == res["clean_plus_quarantined"], "clean_rows": len(clean),
            "quarantined_rows": len(quar), "delivery_unified_rows": nu, "delivery_unified_minus_clean": None if nu is None else nu - len(clean),
-           "problems": len(bad)}
+           "problems": len(bad), "schema": "|".join(f"{f.name}:{f.type}" for f in pq.read_schema(f"{local}/{OUT}/clean/delivery_clean_{y}.parquet")),
+           "schema_matches_expected": pq.read_schema(f"{local}/{OUT}/clean/delivery_clean_{y}.parquet").remove_metadata().equals(schema())}
     os.makedirs("dv", exist_ok=True)
     json.dump(out, open(f"dv/validate_{y}.json", "w"), indent=1)
     pd.DataFrame(bad, columns=["source_path", "raw_line", "problem"]).to_csv(f"dv/validate_problems_{y}.csv", index=False)
@@ -419,7 +493,7 @@ def summary():
     m["label"] = ""
     m.loc[m.phase3_class == "eligible_missing", "label"] = "documented_exception:source_omission"
     m.loc[(m.phase3_class == "delivery_file_problem") & m.date.str.startswith("2002") & m.outcome.str.startswith("absent_from_raw"), "label"] = "documented_exception:source_omission_early_2002"
-    m.loc[m.date == "2022-08-08", "label"] = "unresolved_pending_excel_reader"
+    m.loc[m.date == "2022-08-08", "label"] = "documented_exception:source_omission"   # absent from the Excel file (approved 9 Dec)
     m.loc[m.outcome == "in_early_2002_unlabelled_table", "label"] = "unresolved_source_quantity_meaning (separate table)"
     m.to_csv("ds/cm_missing_delivery_labels.csv", index=False)
     # file-level quarantine
@@ -446,8 +520,9 @@ def summary():
          "status": "quarantined", "label": "quarantine", "evidence": f"{RECON}/qty_all.csv", "decision": "Approved 8 Dec 2026 (records only)", "next_step": "Second source"},
         {"issue_id": "P5-unresolved_percentage_mismatch", "phase": "5", "dataset": "delivery", "records": "4642", "status": "retained_unresolved",
          "label": L_PCT, "evidence": "repair/05_delivery/pct_investigation/", "decision": "Keep published %, exclude from verified-% research", "next_step": "Other-day match test"},
-        {"issue_id": "P5-unresolved_pending_excel_reader", "phase": "5", "dataset": "delivery", "records": "3", "status": "open",
-         "label": "unresolved", "evidence": "repair/05_delivery/excel_20220808/", "decision": "Investigation approved, no data change", "next_step": "Validate Excel reader"},
+        {"issue_id": "P5-unresolved_pending_excel_reader", "phase": "5", "dataset": "delivery", "records": "3", "status": "closed",
+         "label": "documented_exception:source_omission", "evidence": "repair/05_delivery/excel_20220808/",
+         "decision": "Excel file read and validated; the 3 securities are absent (approved 9 Dec 2026)", "next_step": "None"},
         {"issue_id": "P5-file_quarantine_fii_stats_2018-09-10", "phase": "5", "dataset": "fii_stats", "records": "1 file", "status": "quarantined",
          "label": "quarantine", "evidence": f"{OUT}/file_quarantine.csv", "decision": "Approved 8 Dec 2026", "next_step": "None"},
     ])
@@ -457,7 +532,8 @@ def summary():
     tot = {"raw_rows": sum(b.get("raw_rows", 0) for b in bs), "clean_rows": sum(b.get("clean_rows", 0) for b in bs),
            "quarantined": len(q), "quarantine_by_reason": q.quarantine_reason.value_counts().astype(int).to_dict(),
            "one_quantity_lines_excluded": sum(b.get("raw_one_quantity_lines_excluded", 0) for b in bs),
-           "excel_files_not_read": sum(b.get("files_excel_not_read", 0) for b in bs),
+           "excel_rows_added": sum(b.get("raw_excel_rows_added", 0) for b in bs),
+           "raw_rows_csv_and_text_files": sum(b.get("raw_rows", 0) for b in bs) - sum(b.get("raw_excel_rows_added", 0) for b in bs),
            "clean_labels": {k[12:]: sum(b.get(k, 0) for b in bs) for k in keys if k.startswith("clean_label:")},
            "quarantined_labels": {k[18:]: sum(b.get(k, 0) for b in bs) for k in keys if k.startswith("quarantined_label:")},
            "files": len(files), "files_not_matching_reference": int((files.matches_reference == "False").sum()),
@@ -466,7 +542,11 @@ def summary():
            "validation": {"years": len(vs), "all_reconcile": all(v["rows_reconcile"] for v in vs),
                           "cells_compared": sum(v.get("cells_compared", 0) for v in vs), "cells_different": sum(v.get("cells_different", 0) for v in vs),
                           "problems": sum(v["problems"] for v in vs),
-                          "delivery_unified_minus_clean": sum((v["delivery_unified_minus_clean"] or 0) for v in vs)}}
+                          "delivery_unified_minus_clean": sum((v["delivery_unified_minus_clean"] or 0) for v in vs),
+                          "duplicate_keys_in_clean": sum(v.get("duplicate_keys_in_clean", 0) for v in vs),
+                          "excel_rows_in_workbook": sum(v.get("excel_rows_in_workbook", 0) for v in vs),
+                          "excel_rows_in_clean": sum(v.get("excel_rows_in_clean", 0) for v in vs),
+                          "schema_matches_expected_every_year": all(v.get("schema_matches_expected", False) for v in vs)}}
     json.dump(tot, open("ds/summary.json", "w"), indent=1)
     ops = [CommitOperationAdd(path_in_repo=f"{OUT}/{n_}", path_or_fileobj=f"ds/{n_}") for n_ in os.listdir("ds") if n_ != "unresolved_register.csv"]
     ops.append(CommitOperationAdd(path_in_repo="repair/unresolved_register.csv", path_or_fileobj="ds/unresolved_register.csv"))

@@ -38,7 +38,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with: {python-version: '3.12'}
-      - run: pip install -r requirements.txt pyarrow
+      - run: pip install -r requirements.txt pyarrow openpyxl
       - run: python repair_delivery_impl.py build ${{ matrix.year }}
   validate:
     needs: build
@@ -53,7 +53,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with: {python-version: '3.12'}
-      - run: pip install -r requirements.txt pyarrow
+      - run: pip install -r requirements.txt pyarrow openpyxl
       - run: python repair_delivery_impl.py validate ${{ matrix.year }}
   summary:
     needs: [validate, checks]
@@ -63,5 +63,5 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with: {python-version: '3.12'}
-      - run: pip install -r requirements.txt pyarrow
+      - run: pip install -r requirements.txt pyarrow openpyxl
       - run: python repair_delivery_impl.py summary
