@@ -332,6 +332,7 @@ def ca_match():
     low = m.subject.fillna("").str.lower()
     m["ca_type"] = [("split" if "split" in s else "bonus" if "bonus" in s else "rights" if "rights" in s else "demerger" if "demerger" in s or "arrangement" in s
                      else "dividend" if "dividend" in s else "other" if s else "none") for s in low]
+    os.makedirs(OUT, exist_ok=True)
     m.to_csv(f"{OUT}/base_adjustments_vs_nse_ca.csv", index=False)
     x = pd.read_csv(f"{local}/{HF}/cm_extreme_moves_classified.csv", dtype=str, keep_default_na=False)
     xm = x.merge(subj, on=["symbol", "date"], how="left")
