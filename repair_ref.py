@@ -209,5 +209,116 @@ def register():
     print(f"register updated: {int(m.sum())} entry")
 
 
+def lots():
+    """Cross-source: NSE's daily lot-size files (data/.../lot_sizes.csv) vs the reference table and the bhavcopy lot."""
+    api, rid = hf_sync.api, hf_sync.repo_id()
+    local = retry(snapshot_download, rid, repo_type="dataset", token=api.token, local_dir="/tmp/lt",
+                  allow_patterns=["data/*/*/*/lot_sizes.csv", "reference/lot_sizes.csv", "reference/lot_sizes_current.csv"])
+    snaps = sorted(glob.glob(f"{local}/data/*/*/*/lot_sizes.csv"))
+    nse = pd.concat([pd.read_csv(f, dtype=str) for f in snaps], ignore_index=True) if snaps else pd.DataFrame()
+    ref = pd.read_csv(f"{local}/reference/lot_sizes.csv", dtype=str)
+    ref = ref[ref.instrument == "FUT"]
+    out = {"snapshot_files": len(snaps)}
+    if len(nse):
+        nse["lot"] = pd.to_numeric(nse.lot, errors="coerce")
+        out["snapshot_dates"] = [nse.date.min(), nse.date.max()]
+        m = nse.merge(ref, on=["symbol", "expiry"], how="left")
+        m = m[(m.date >= m.from_date) & (m.date <= m.to_date)]
+        m["lot_size"] = pd.to_numeric(m.lot_size, errors="coerce")
+        out["snapshot_rows"] = len(nse)
+        out["matched_to_reference"] = len(m)
+        out["lot_equal"] = int((m.lot == m.lot_size).sum())
+        out["lot_different"] = int((m.lot != m.lot_size).sum())
+        out["by_method"] = m.groupby("method").apply(lambda g: f"{int((g.lot == g.lot_size).sum())}/{len(g)}").to_dict()
+        os.makedirs("lt", exist_ok=True)
+        m[m.lot != m.lot_size].to_csv("lt/lot_snapshot_differences.csv", index=False)
+    cur = pd.read_csv(f"{local}/reference/lot_sizes_current.csv", dtype=str)
+    idx = cur[cur.symbol.isin(["NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY"])]
+    out["index_lot_revisions"] = idx.to_dict("records")
+    os.makedirs("lt", exist_ok=True)
+    json.dump(out, open("lt/lots_summary.json", "w"), indent=1, default=str)
+    commit([f for f in glob.glob("lt/*")], "phase 6A lot-size cross-source")
+    print(json.dumps({k: v for k, v in out.items() if k != "index_lot_revisions"}, default=str))
+
+
+def expiry():
+    """Every expiry in reference/expiries.csv vs the trading calendar (sessions present in fo_unified/coverage.csv)."""
+    api, rid = hf_sync.api, hf_sync.repo_id()
+    local = retry(snapshot_download, rid, repo_type="dataset", token=api.token, local_dir="/tmp/ex",
+                  allow_patterns=["reference/expiries.csv", "fo_unified/coverage.csv", "special_sessions.txt"])
+    ex = pd.read_csv(f"{local}/reference/expiries.csv", dtype=str)
+    cov = pd.read_csv(f"{local}/fo_unified/coverage.csv", dtype=str)
+    sessions = set(cov[pd.to_numeric(cov.rows, errors="coerce") > 0].date)
+    last = max(sessions)
+    ex["is_session"] = ex.expiry.isin(sessions)
+    ex["future"] = ex.expiry > last
+    ex["last_traded_le_expiry"] = ex.last_traded.fillna("") <= ex.expiry
+    ex["last_seen_after_expiry"] = ex.last_seen > ex.expiry
+    sl = sorted(sessions)
+    nxt = {d: sl[i + 1] for i, d in enumerate(sl[:-1])}
+    def kind(r):
+        if r.future:
+            return "future_expiry (not yet checkable)"
+        if r.is_session:
+            return "expiry_is_trading_session"
+        return "expiry_not_a_session"
+    ex["outcome"] = ex.apply(kind, axis=1)
+    bad = ex[ex.outcome == "expiry_not_a_session"]
+    os.makedirs("ex", exist_ok=True)
+    ex.to_csv("ex/expiry_checks.csv", index=False)
+    # weekday regime per index symbol and year (monthly + weekly), for review against NSE circulars
+    past = ex[~ex.future & (ex.group == "index")]
+    reg = past.groupby(["symbol", past.expiry.str[:4], "kind", "weekday"]).size().rename("n").reset_index()
+    reg.to_csv("ex/index_expiry_weekdays.csv", index=False)
+    s = {"expiries": len(ex), "outcome": ex.outcome.value_counts().astype(int).to_dict(),
+         "not_a_session_examples": bad.head(20)[["symbol", "expiry", "weekday", "kind", "last_seen", "last_traded"]].to_dict("records"),
+         "last_seen_after_expiry": int((ex.last_seen_after_expiry & ~ex.future).sum()),
+         "last_seen_after_expiry_dates": ex[ex.last_seen_after_expiry & ~ex.future].expiry.value_counts().head(10).astype(int).to_dict(),
+         "traded_after_expiry": int((~ex.last_traded_le_expiry & ex.last_traded.notna()).sum())}
+    json.dump(s, open("ex/expiry_summary.json", "w"), indent=1, default=str)
+    commit([f for f in glob.glob("ex/*")], "phase 6A expiry calendar checks")
+    print(json.dumps(s, default=str))
+
+
+def nifty_it():
+    """index_history/NIFTY_IT.csv 2003-2005 close vs the daily NSE index files for the same dates."""
+    api, rid = hf_sync.api, hf_sync.repo_id()
+    local = retry(snapshot_download, rid, repo_type="dataset", token=api.token, local_dir="/tmp/it",
+                  allow_patterns=["index_history/NIFTY_IT.csv", "history/2003/indices/*", "history/2004/indices/*", "history/2005/indices/*",
+                                  "repair/06_reference/index_checks.csv"])
+    h = pd.read_csv(f"{local}/index_history/NIFTY_IT.csv", dtype=str)
+    chk = pd.read_csv(f"{local}/repair/06_reference/index_checks.csv", dtype=str, keep_default_na=False)
+    fl = chk[(chk.check == "index_ohlc_inconsistent") & (chk.dataset == "NIFTY_IT")]
+    rows = []
+    for p in sorted(glob.glob(f"{local}/history/200[345]/indices/*")):
+        t = text(p)
+        d = re.search(r"(\d{8})", p).group(1)
+        for ln in t.splitlines():
+            f = [x.strip() for x in ln.split(",")]
+            if f and re.search(r"\bIT\b", f[0]) and len(f) >= 6:
+                rows.append({"date": f"{d[:4]}-{d[4:6]}-{d[6:]}", "name": f[0], "open": f[2], "high": f[3], "low": f[4], "close": f[5]})
+    daily = pd.DataFrame(rows)
+    os.makedirs("it", exist_ok=True)
+    daily.to_csv("it/daily_it_index_2003_2005.csv", index=False)
+    s = {"flagged": len(fl), "history_columns": list(h.columns), "daily_rows": len(daily),
+         "daily_names": daily.name.value_counts().head(5).astype(int).to_dict() if len(daily) else {}}
+    if len(daily):
+        hc = h.rename(columns={c: c.lower() for c in h.columns})
+        dcol = next(c for c in hc.columns if "date" in c)
+        hc["d"] = pd.to_datetime(hc[dcol], errors="coerce").dt.strftime("%Y-%m-%d")
+        m = fl.merge(daily, left_on="key", right_on="date", how="left")
+        m = m.merge(hc[["d", "open", "high", "low", "close"]].rename(columns=lambda c: "h_" + c if c != "d" else c), left_on="key", right_on="d", how="left")
+        m.to_csv("it/nifty_it_crosscheck.csv", index=False)
+        dc, ho, hcl = (pd.to_numeric(m.close, errors="coerce"), pd.to_numeric(m.h_open, errors="coerce"), pd.to_numeric(m.h_close, errors="coerce"))
+        do = pd.to_numeric(m.open, errors="coerce")
+        s.update({"matched_daily": int(m.close.notna().sum()),
+                  "daily_close_equals_history_close": int((abs(dc - hcl) < 0.01).sum()),
+                  "daily_open_equals_history_open": int((abs(do - ho) < 0.01).sum()),
+                  "daily_close_x10_near_history_open_scale": int(((dc / ho) > 0.5).sum())})
+    json.dump(s, open("it/nifty_it_summary.json", "w"), indent=1, default=str)
+    commit([f for f in glob.glob("it/*")], "phase 6A NIFTY IT history cross-check")
+    print(json.dumps(s, default=str))
+
+
 if __name__ == "__main__":
-    {"index": index, "participant": participant, "register": register}[sys.argv[1]]()
+    {"index": index, "participant": participant, "register": register, "lots": lots, "expiry": expiry, "nifty_it": nifty_it}[sys.argv[1]]()
