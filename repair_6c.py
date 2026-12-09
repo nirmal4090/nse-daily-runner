@@ -336,7 +336,7 @@ def factors():
     for (sym, d), g in st1.groupby(["symbol", "exd"]):
         fs = sorted({round(v, 10) for v in g.factor if v is not None})
         status = "parsed" if len(fs) == 1 else ("conflicting_records" if len(fs) > 1 else "unparsed:" + g.derivation.iloc[0])
-        ev.append({"symbol": sym, "ex_date": d, "isin": g.isin.iloc[0], "series": g.series.iloc[0], "nse_subject": " || ".join(sorted(set(g.subject))),
+        ev.append({"symbol": sym, "ex_date": d, "isin": g["isin"].iloc[0], "series": g.series.iloc[0], "nse_subject": " || ".join(sorted(set(g.subject))),
                    "nse_records": len(g), "announcement_date": next((x for x in g.caBroadcastDate if x.strip() not in ("", "-")), ""),
                    "record_date": next((x for x in g.recDate if x.strip() not in ("", "-")), ""),
                    "factor": fs[0] if len(fs) == 1 else "", "derivation": g.derivation.iloc[0] if len(fs) == 1 else "", "parse_status": status})
