@@ -670,5 +670,61 @@ def press():
     print(json.dumps(sm, default=str))
 
 
+def manifest():
+    """Reproducibility: every 6C output and input with SHA-256, code commit, version."""
+    local = dl("/tmp/mf", [f"{HF}/**", CA, f"{B6}/probe/*", "cm_unified/cm_*.parquet", P3OHLC, FLAGS])
+    rows = []
+    for role, pat in (("output", f"{HF}/**/*"), ("input", CA), ("input", f"{B6}/probe/*"), ("input", "cm_unified/cm_*.parquet"), ("input", P3OHLC), ("input", FLAGS)):
+        for f in sorted(glob.glob(f"{local}/{pat}", recursive=True)):
+            if os.path.isfile(f) and not f.endswith("manifest.csv"):
+                rows.append({"role": role, "path": os.path.relpath(f, local), "bytes": os.path.getsize(f), "sha256": sha(f)})
+    os.makedirs(OUT, exist_ok=True)
+    pd.DataFrame(rows).to_csv(f"{OUT}/manifest.csv", index=False)
+    meta = {"version": VERSION, "runner_commit": os.environ.get("GITHUB_SHA", ""), "code_sha256": code_sha(), "files": len(rows),
+            "rebuild": "python repair_6c.py symbols; factors; adjusted; labels; completeness; validate (workflow repair_6c.yml at runner_commit)",
+            "created_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+    json.dump(meta, open(f"{OUT}/manifest.json", "w"), indent=1)
+    commit([f"{OUT}/manifest.csv", f"{OUT}/manifest.json"], "phase 6C: reproducibility manifest")
+    print(json.dumps({k: v for k, v in meta.items() if k != "code_sha256"}))
+
+
+def register():
+    from huggingface_hub import hf_hub_download
+    api, rid = hf_sync.api, hf_sync.repo_id()
+    p = retry(hf_hub_download, rid, "repair/unresolved_register.csv", repo_type="dataset", token=api.token, cache_dir="/tmp/rg")
+    reg = list(csv.DictReader(open(p, newline="")))
+    cols = list(reg[0].keys())
+    reg = [r for r in reg if r["issue_id"] and not r["issue_id"].startswith("P6C-")]
+    d, e = "2026-12-09", HF + "/"
+    new = [
+        ("P6C-extreme_corporate_action_unadjusted", "cm", 855, "closed", "documented_exception:corporate_action_unadjusted", e + "cm_extreme_move_labels.csv", "Move on an NSE corporate-action ex-date; raw kept", "None"),
+        ("P6C-extreme_listing_or_series_start", "cm", 801, "closed", "documented_exception:listing_or_series_start", e + "cm_extreme_move_labels.csv", "Previous close is NSE base/issue price", "None"),
+        ("P6C-extreme_resumed_after_gap", "cm", 535, "closed", "documented_exception:resumed_after_gap", e + "cm_extreme_move_labels.csv", "Trading resumed after >5 missing sessions", "None"),
+        ("P6C-extreme_low_price_tick", "cm", 356, "closed", "documented_exception:low_price_tick", e + "cm_extreme_move_labels.csv", "Move of Rs 0.10 or less", "None"),
+        ("P6C-extreme_prev_close_base", "cm", 146, "open", "unresolved_prev_close_base", e + "cm_extreme_move_labels.csv", "118 linked to 2001-07-02", "Needs NSE source"),
+        ("P6C-extreme_one_day_spike", "cm", 33, "quarantined", "quarantine:unresolved_one_day_spike", e + "cm_spike_quarantine_log.csv", "Approved quarantine; values and raw lines kept", "Reinstate only with an authoritative source"),
+        ("P6C-extreme_no_ca_evidence", "cm", 729, "open", "unresolved_no_ca_evidence", e + "cm_extreme_move_labels.csv", "Kept, no value change; 339 in 2000-2001", "Check against candidate unrecorded corporate actions"),
+        ("P6C-index_market_wide_move", "index", 39, "closed", "documented_exception:market_wide_move", e + "index_extreme_move_labels.csv", "Market-wide days", "None"),
+        ("P6C-prev_close_2001_07_02", "cm", 347, "open", "unresolved_prev_close_base", e + "prev_close_2001_07_02_labels.csv", "Previous close kept as published; closes unaffected; no replacement inferred", "Needs NSE source"),
+        ("P6C-early_ended_symbol_change", "reference", 3, "closed", "documented_exception:symbol_change_contract_ended", e + "early_ended_contract_labels.csv", "AIRDECCAN, JSTAINLESS, PVR", "None"),
+        ("P6C-akruti_fo_exit", "reference", 1, "open", "unresolved_fo_exit", e + "early_ended_contract_labels.csv", "F&O exit at Mar 2009 expiry; exclusion circular not found", "Locate NSE circular"),
+        ("P6C-ca_coverage_pre_2005", "corporate_actions", 5, "open", "research_limitation:ca_history_incomplete", e + "ca_coverage_by_year.csv", "NSE records thin for 2000-2004; adjusted series incomplete there", "Second source for 2000-2004"),
+        ("P6C-ca_candidate_unrecorded", "corporate_actions", 412, "open", "unresolved_candidate_unrecorded_ca", e + "candidate_unrecorded_corporate_actions.csv", "Ratio-like drops with no NSE record (147 before 2005); not adjusted", "Second source"),
+        ("P6C-factor_not_applied", "corporate_actions", 47, "open", "unresolved_factor_not_applied", e + "adjustment_factors.csv", "28 boundary-inconsistent, 13 unparsed, 5 no prices, 1 conflicting", "Review each"),
+        ("P6C-symbol_continuity_ambiguous", "reference", 102, "open", "unresolved_symbol_mapping", e + "symbol_continuity.csv", "Not joined", "Review each"),
+        ("P6C-ca_announcement_dates", "corporate_actions", 0, "open", "research_limitation:no_announcement_dates", e + "adjustment_factors.csv", "NSE API gives no announcement dates; treat events as known no earlier than ex-date", "Find announcement source"),
+    ]
+    for t in new:
+        reg.append(dict(zip(cols, [t[0], "6C", t[1], str(t[2]), t[3], t[4], t[5], t[6], t[7], str(t[2]), d])))
+    os.makedirs(OUT, exist_ok=True)
+    with open(f"{OUT}/unresolved_register.csv", "w", newline="") as fh:
+        w = csv.DictWriter(fh, fieldnames=cols)
+        w.writeheader()
+        w.writerows(reg)
+    retry(api.create_commit, rid, repo_type="dataset", commit_message="register: Phase 6C entries",
+          operations=[CommitOperationAdd(path_in_repo="repair/unresolved_register.csv", path_or_fileobj=f"{OUT}/unresolved_register.csv")])
+    print(f"register: {len(new)} P6C entries, {len(reg)} total")
+
+
 if __name__ == "__main__":
-    {"labels": labels, "completeness": completeness, "symbols": symbols, "factors": factors, "adjusted": adjusted, "validate": validate, "press": press}[sys.argv[1]]()
+    {"labels": labels, "completeness": completeness, "symbols": symbols, "factors": factors, "adjusted": adjusted, "validate": validate, "press": press, "manifest": manifest, "register": register}[sys.argv[1]]()
