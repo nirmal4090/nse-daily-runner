@@ -1,0 +1,559 @@
+"""Phase 6C (approved 9 Dec 2026): implement the 6B decisions, Stage 1 adjusted prices, symbol continuity, CA completeness.
+Raw files and cm_unified are never written. Outputs: repair/06c/ (one commit per job). Logs print counts only.
+
+  python repair_6c.py labels        extreme-move labels (33 spikes quarantined), 39 index moves, 4 early-ended contracts,
+                                    347 previous-close values on 2001-07-02, Phase 3 OHLC cross-reference
+  python repair_6c.py completeness  NSE corporate-action coverage by year, type and symbol; candidate unrecorded events
+  python repair_6c.py symbols       NSE symbol-change file vs ISIN continuity; approved links only where unambiguous
+  python repair_6c.py factors       Stage 1 factor table (splits, bonuses, consolidations) with boundary validation
+  python repair_6c.py adjusted      cm_adjusted research series (raw columns kept, adjusted columns added)
+  python repair_6c.py validate      independent re-derivation of every output (csv module / separate parser)
+"""
+import csv, glob, hashlib, io, json, math, os, re, sys, time
+from collections import Counter, defaultdict
+import pandas as pd
+from huggingface_hub import snapshot_download, CommitOperationAdd
+import hf_sync
+from repair_fo import retry, raw_text
+
+HF = "repair/06c"
+B6 = "repair/06b_audit"
+OUT = "c6"
+FLAGS = "integrity_report/final/audit/flagged_records.csv"
+P3OHLC = "repair/03_cm/ohlc/cm_ohlc_investigation.csv"
+CA = f"{B6}/sources/nse_corporate_actions/all.csv"
+VERSION = "6C-1"
+
+
+def dl(local, patterns):
+    return retry(snapshot_download, hf_sync.repo_id(), repo_type="dataset", token=hf_sync.api.token, local_dir=local, allow_patterns=patterns)
+
+
+def commit(files, msg):
+    retry(hf_sync.api.create_commit, hf_sync.repo_id(), repo_type="dataset", commit_message=msg,
+          operations=[CommitOperationAdd(path_in_repo=f"{HF}/{os.path.relpath(f, OUT)}", path_or_fileobj=f) for f in files])
+
+
+def sha(p):
+    return hashlib.sha256(open(p, "rb").read()).hexdigest()
+
+
+def code_sha():
+    return sha(__file__)
+
+
+def cm_path(d):
+    y, m, dd = d[:4], d[5:7], d[8:10]
+    return [f"history/{y}/cm_bhav/cm_bhav_{y}{m}{dd}.csv.zip", f"data/{y}/{m}/{dd}/cm_bhav.csv.gz"]
+
+
+def find_raw_line(local, d, symbol, series):
+    """Physical line number (1-based) and text of a symbol/series row in the raw CM file of day d."""
+    for p in cm_path(d):
+        f = f"{local}/{p}"
+        if not os.path.exists(f):
+            continue
+        lines = raw_text(f).splitlines()
+        hdr = [h.strip().upper() for h in next(csv.reader([lines[0]]))]
+        si = next(i for i, h in enumerate(hdr) if h in ("SYMBOL", "TCKRSYMB"))
+        ri = next(i for i, h in enumerate(hdr) if h in ("SERIES", "SCTYSRS"))
+        for n, ln in enumerate(lines[1:], 2):
+            r = next(csv.reader([ln])) if ln.strip() else []
+            if len(r) > max(si, ri) and r[si].strip() == symbol and r[ri].strip() == series:
+                return p, n, ln, sha(f)
+        return p, "", "", sha(f)
+    return "", "", "", ""
+
+
+def load_cm(local, cols=("date", "symbol", "series", "isin", "open", "high", "low", "close", "prev_close", "volume")):
+    df = pd.concat([pd.read_parquet(f, columns=list(cols)) for f in sorted(glob.glob(f"{local}/cm_unified/cm_*.parquet"))], ignore_index=True)
+    df["date"] = df.date.astype(str).str[:10]
+    return df
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+def labels():
+    local = dl("/tmp/lb", [f"{B6}/cm_extreme_moves_classified.csv", f"{B6}/extreme_moves_vs_nse_ca.csv", f"{B6}/index_extreme_moves.csv",
+                           f"{B6}/base_adjustments_vs_nse_ca.csv", f"{B6}/early_ended_contracts_investigation.csv", P3OHLC])
+    x = pd.read_csv(f"{local}/{B6}/extreme_moves_vs_nse_ca.csv", dtype=str, keep_default_na=False)
+    p3 = pd.read_csv(f"{local}/{P3OHLC}", dtype=str, keep_default_na=False)
+    p3k = {(r.date, r.symbol, r.series): r.proposed_outcome for r in p3.itertuples()}
+    days = sorted(set(x.date) | {"2001-07-02"})
+    dl("/tmp/lb", [p for d in days for p in cm_path(d)])
+    os.makedirs(OUT, exist_ok=True)
+    files, s = [], {}
+
+    lab = {"corporate_action": "documented_exception:corporate_action_unadjusted",
+           "first_row": "documented_exception:listing_or_series_start", "resumed": "documented_exception:resumed_after_gap",
+           "low_price": "documented_exception:low_price_tick", "nse_base": "unresolved_prev_close_base",
+           "spike": "quarantine:unresolved_one_day_spike", "sustained": "unresolved_no_ca_evidence"}
+    out = []
+    for r in x.itertuples():
+        if r.ca_on_date == "True":
+            k = "corporate_action"
+        else:
+            k = next(key for key in ("first_row", "resumed", "low_price", "nse_base", "spike", "sustained") if r.outcome.startswith(key))
+        p, n, ln, h = find_raw_line(local, r.date, r.symbol, r.series)
+        ph3 = p3k.get((r.date, r.symbol, r.series), "")
+        label = lab[k]
+        action = "quarantine" if k == "spike" else "label"
+        if k == "spike" and ph3.lower().startswith("quarantine"):
+            action = "already_quarantined_phase3"   # one quarantine entry only
+        out.append({"date": r.date, "symbol": r.symbol, "series": r.series, "open": r.open, "high": r.high, "low": r.low, "close": r.close,
+                    "prev_close": r.prev_close, "move_vs_prev_close": r.move_vs_prev_close, "phase6b_outcome": r.outcome,
+                    "nse_ca_subject": r.subject, "label": label, "action": action,
+                    "linked_issue": "2001-07-02_prev_close_base" if r.date == "2001-07-02" else "",
+                    "phase3_ohlc_outcome": ph3, "ohlc_consistent": r.ohlc_consistent,
+                    "source_path": p, "raw_line": n, "source_line": ln, "source_sha256": h})
+    ex = pd.DataFrame(out)
+    ex.to_csv(f"{OUT}/cm_extreme_move_labels.csv", index=False)
+    q = ex[ex.action == "quarantine"]
+    q.to_csv(f"{OUT}/cm_spike_quarantine_log.csv", index=False)
+    files += [f"{OUT}/cm_extreme_move_labels.csv", f"{OUT}/cm_spike_quarantine_log.csv"]
+    s["cm_extreme"] = {"records": len(ex), "by_label": ex.label.value_counts().astype(int).to_dict(),
+                       "quarantined": len(q), "already_quarantined_phase3": int((ex.action == "already_quarantined_phase3").sum()),
+                       "raw_line_found": int((ex.raw_line != "").sum()), "linked_2001_07_02": int((ex.linked_issue != "").sum()),
+                       "ohlc_inconsistent": int((ex.ohlc_consistent == "False").sum()),
+                       "ohlc_inconsistent_in_phase3": int(((ex.ohlc_consistent == "False") & (ex.phase3_ohlc_outcome != "")).sum()),
+                       "phase3_outcomes": ex[ex.phase3_ohlc_outcome != ""].phase3_ohlc_outcome.value_counts().astype(int).to_dict()}
+
+    ix = pd.read_csv(f"{local}/{B6}/index_extreme_moves.csv", dtype=str, keep_default_na=False)
+    ix["label"] = "documented_exception:market_wide_move"
+    ix.to_csv(f"{OUT}/index_extreme_move_labels.csv", index=False)
+    files.append(f"{OUT}/index_extreme_move_labels.csv")
+    s["index_extreme"] = {"records": len(ix), "dates": int(ix.record_key.nunique())}
+
+    # 2001-07-02: previous close differs from the 2001-06-29 close on consecutive sessions
+    b = pd.read_csv(f"{local}/{B6}/base_adjustments_vs_nse_ca.csv", dtype=str, keep_default_na=False)
+    b = b[(b.date == "2001-07-02") & (pd.to_numeric(b.gap_sessions, errors="coerce") == 1)]
+    pc = []
+    for r in b.itertuples():
+        p, n, ln, h = find_raw_line(local, r.date, r.symbol, r.series)
+        pc.append({"date": r.date, "symbol": r.symbol, "series": r.series, "prev_close_published": r.prev_close,
+                   "close_2001_06_29": r.p_close, "close_2001_07_02": r.close, "label": "unresolved_prev_close_base",
+                   "note": "previous close kept as published; no replacement inferred; close unaffected",
+                   "extreme_flag_linked": bool(((ex.date == r.date) & (ex.symbol == r.symbol) & (ex.series == r.series)).any()),
+                   "source_path": p, "raw_line": n, "source_line": ln, "source_sha256": h})
+    pcd = pd.DataFrame(pc)
+    pcd.to_csv(f"{OUT}/prev_close_2001_07_02_labels.csv", index=False)
+    files.append(f"{OUT}/prev_close_2001_07_02_labels.csv")
+    s["prev_close_2001_07_02"] = {"records": len(pcd), "with_linked_extreme_flag": int(pcd.extreme_flag_linked.sum())}
+
+    ee = pd.read_csv(f"{local}/{B6}/early_ended_contracts_investigation.csv", dtype=str, keep_default_na=False)
+    ee["label"] = ["unresolved_fo_exit" if sy == "AKRUTI" else "documented_exception:symbol_change_contract_ended" for sy in ee.symbol]
+    ee["evidence"] = ["NSE symbol-change file; F&O exit at the Mar 2009 expiry is a separate open question (exclusion circular not found)"
+                      if sy == "AKRUTI" else "NSE symbol-change file (effective the session after the last F&O session)" for sy in ee.symbol]
+    ee.to_csv(f"{OUT}/early_ended_contract_labels.csv", index=False)
+    files.append(f"{OUT}/early_ended_contract_labels.csv")
+    s["early_ended"] = ee.label.value_counts().astype(int).to_dict()
+    s["code_sha256"], s["version"] = code_sha(), VERSION
+    json.dump(s, open(f"{OUT}/labels_summary.json", "w"), indent=1, default=str)
+    files.append(f"{OUT}/labels_summary.json")
+    commit(files, "phase 6C: 6B labels, spike quarantine, 2001-07-02 previous close, early-ended contracts")
+    print(json.dumps({k: v for k, v in s.items() if k != "code_sha256"}, default=str))
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+def ca_type(sj):
+    s = sj.lower()
+    t = []
+    for k, pat in (("bonus", r"bonus"), ("split", r"split|sub-?division"), ("consolidation", r"consolidat"), ("rights", r"\brights?\b"),
+                   ("demerger", r"demerg|scheme of arrangement|arrangement"), ("buyback", r"buy ?back"),
+                   ("special_dividend", r"special div"), ("dividend", r"div"), ("interest_redemption", r"interest|redemption"),
+                   ("meeting", r"agm|egm|meeting")):
+        if re.search(pat, s):
+            t.append(k)
+    return "|".join(t) or "other"
+
+
+def completeness():
+    local = dl("/tmp/cp", [CA, f"{B6}/extreme_moves_vs_nse_ca.csv", "cm_unified/cm_*.parquet"])
+    ca = pd.read_csv(f"{local}/{CA}", dtype=str, keep_default_na=False)
+    ca["exd"] = pd.to_datetime(ca.exDate, format="%d-%b-%Y", errors="coerce")
+    ca["year"] = ca.exd.dt.year
+    ca["type"] = ca.subject.map(ca_type)
+    ca["has_broadcast_date"] = ca.caBroadcastDate.str.strip().ne("") & ca.caBroadcastDate.ne("-")
+    cm = load_cm(local, ("date", "symbol", "series"))
+    eq = cm[cm.series == "EQ"]
+    sym_year = eq.groupby(eq.date.str[:4]).symbol.nunique()
+    os.makedirs(OUT, exist_ok=True)
+    rows = []
+    for y, g in ca.groupby("year"):
+        y = int(y)
+        tt = Counter(t for ts in g.type for t in ts.split("|"))
+        rows.append({"year": y, "records": len(g), "symbols_with_records": g.symbol.nunique(), "cm_eq_symbols": int(sym_year.get(str(y), 0)),
+                     "records_per_100_eq_symbols": round(100 * len(g) / max(1, sym_year.get(str(y), 1)), 1),
+                     **{f"type_{k}": tt.get(k, 0) for k in ("dividend", "bonus", "split", "consolidation", "rights", "demerger", "buyback", "special_dividend", "other")},
+                     "with_broadcast_date": int(g.has_broadcast_date.sum())})
+    cy = pd.DataFrame(rows)
+    med = cy[cy.year >= 2006].records_per_100_eq_symbols.median()
+    cy["coverage_status"] = ["incomplete_suspected" if r < 0.5 * med else "normal" for r in cy.records_per_100_eq_symbols]
+    cy.to_csv(f"{OUT}/ca_coverage_by_year.csv", index=False)
+    bysym = ca.groupby("symbol").agg(records=("subject", "size"), first_exdate=("exd", "min"), last_exdate=("exd", "max")).reset_index()
+    cmspan = eq.groupby("symbol").date.agg(["min", "max"]).rename(columns={"min": "cm_first", "max": "cm_last"}).reset_index()
+    bs = cmspan.merge(bysym, on="symbol", how="left").fillna({"records": 0})
+    bs["no_ca_records"] = bs.records == 0
+    bs.to_csv(f"{OUT}/ca_coverage_by_symbol.csv", index=False)
+    # candidate unrecorded split/bonus: extreme drop close to a simple ratio with no NSE record that day
+    x = pd.read_csv(f"{local}/{B6}/extreme_moves_vs_nse_ca.csv", dtype=str, keep_default_na=False)
+    x["ratio"] = pd.to_numeric(x.close, errors="coerce") / pd.to_numeric(x.prev_close, errors="coerce")
+    common = {0.5: "1:1 bonus or 2:1 split", 1 / 3: "2:1 bonus or 3:1 split", 0.2: "5:1 split", 0.1: "10:1 split", 0.25: "3:1 bonus or 4:1 split",
+              2 / 3: "1:2 bonus"}
+    def near(rt):
+        for v, n in common.items():
+            if rt and abs(rt / v - 1) <= 0.05:
+                return n
+        return ""
+    x["pattern"] = x.ratio.map(near)
+    cand = x[(x.ca_on_date == "False") & (x.pattern != "")]
+    cand[["date", "symbol", "series", "prev_close", "close", "ratio", "pattern", "outcome"]].to_csv(f"{OUT}/candidate_unrecorded_corporate_actions.csv", index=False)
+    s = {"ca_records": len(ca), "years": len(cy), "median_records_per_100_eq_symbols_2006_on": med,
+         "years_incomplete_suspected": cy[cy.coverage_status != "normal"].year.tolist(),
+         "type_totals": dict(Counter(t for ts in ca.type for t in ts.split("|"))),
+         "records_with_broadcast_date": int(ca.has_broadcast_date.sum()),
+         "eq_symbols_without_any_ca_record": int(bs.no_ca_records.sum()), "eq_symbols": len(bs),
+         "candidate_unrecorded_events": len(cand), "candidate_by_year_lt_2005": int((cand.date < "2005").sum()),
+         "code_sha256": code_sha(), "version": VERSION}
+    json.dump(s, open(f"{OUT}/ca_completeness_summary.json", "w"), indent=1, default=str)
+    files = [f"{OUT}/ca_coverage_by_year.csv", f"{OUT}/ca_coverage_by_symbol.csv", f"{OUT}/candidate_unrecorded_corporate_actions.csv",
+             f"{OUT}/ca_completeness_summary.json"]
+    commit(files, "phase 6C: corporate-action completeness register")
+    print(json.dumps({k: v for k, v in s.items() if k != "code_sha256"}, default=str))
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+def symbols():
+    local = dl("/tmp/sy", [f"{B6}/probe/nse_symbolchange.csv", f"{B6}/symbol_changes_by_isin.csv", "cm_unified/cm_*.parquet"])
+    raw = open(f"{local}/{B6}/probe/nse_symbolchange.csv", encoding="latin-1").read()
+    rows = list(csv.reader(io.StringIO(raw)))
+    hdr, body = rows[0], [r for r in rows[1:] if len(r) >= 4]
+    nse = pd.DataFrame([{"company": r[0].strip(), "old": r[1].strip().upper(), "new": r[2].strip().upper(), "eff_raw": r[3].strip(), "nse_line": i}
+                        for i, r in enumerate(body, 2)])
+    nse["effective"] = pd.to_datetime(nse.eff_raw, format="%d-%b-%Y", errors="coerce").dt.strftime("%Y-%m-%d")
+    isn = pd.read_csv(f"{local}/{B6}/symbol_changes_by_isin.csv", dtype=str, keep_default_na=False)
+    cm = load_cm(local, ("date", "symbol", "series", "isin"))
+    cm = cm[cm.series.isin(["EQ", "BE", "BZ", "SM", "ST"])]
+    span = cm.groupby("symbol").date.agg(["min", "max"])
+    sessions = sorted(cm.date.unique())
+    import bisect
+    def next_session(d):
+        i = bisect.bisect_left(sessions, d)
+        return sessions[i] if i < len(sessions) else ""
+    isin_pairs = {(r.old_symbol, r.new_symbol): r for r in isn.itertuples()}
+    used_isin = set()
+    out = []
+    old_counts = Counter(nse.old)
+    for r in nse.itertuples():
+        o, n = r.old, r.new
+        ol = span["max"].get(o, "")
+        nf = span["min"].get(n, "")
+        ip = isin_pairs.get((o, n))
+        if ip is not None:
+            used_isin.add((o, n))
+        in_cm = bool(ol) and bool(nf)
+        eff_ns = next_session(r.effective) if isinstance(r.effective, str) else ""
+        timing_ok = in_cm and nf >= ol and (nf <= eff_ns or nf == r.effective) and ol < (r.effective or "9999")
+        if not isinstance(r.effective, str):
+            st = "ambiguous:unparsed_effective_date"
+        elif old_counts[o] > 1 and ip is None:
+            st = "ambiguous:old_symbol_changed_more_than_once"
+        elif ip is not None and timing_ok:
+            st = "linked:nse_record_and_isin_agree"
+        elif ip is not None:
+            st = "ambiguous:isin_agrees_timing_differs"
+        elif in_cm and timing_ok and r.effective < "2011-07-01":
+            st = "linked:nse_record_and_cm_timing (pre-ISIN period)"
+        elif in_cm and timing_ok:
+            st = "ambiguous:nse_record_no_isin_continuity"
+        elif not in_cm:
+            st = "not_applicable:symbol_not_in_cm_equity_series"
+        else:
+            st = "ambiguous:timing_inconsistent"
+        out.append({"nse_line": r.nse_line, "company": r.company, "old_symbol": o, "new_symbol": n, "effective_date": r.effective,
+                    "old_last_cm": ol, "new_first_cm": nf, "isin": ip.isin if ip is not None else "", "status": st,
+                    "join_histories": st.startswith("linked")})
+    sm = pd.DataFrame(out)
+    for r in isn.itertuples():
+        if (r.old_symbol, r.new_symbol) not in used_isin:
+            sm = pd.concat([sm, pd.DataFrame([{"nse_line": "", "company": "", "old_symbol": r.old_symbol, "new_symbol": r.new_symbol,
+                                               "effective_date": "", "old_last_cm": r.old_last, "new_first_cm": r.new_first, "isin": r.isin,
+                                               "status": "ambiguous:isin_only_no_nse_record", "join_histories": False}])], ignore_index=True)
+    os.makedirs(OUT, exist_ok=True)
+    sm.to_csv(f"{OUT}/symbol_continuity.csv", index=False)
+    links = sm[sm.join_histories]
+    # chains: a symbol must not map to two different successors
+    dup_old = links.old_symbol.duplicated(keep=False).sum()
+    s = {"nse_records": len(nse), "isin_changes": len(isn), "status": sm.status.value_counts().astype(int).to_dict(),
+         "linked": len(links), "linked_old_symbol_with_two_successors": int(dup_old), "isin_changes_matched_to_nse": len(used_isin),
+         "nse_source_sha256": sha(f"{local}/{B6}/probe/nse_symbolchange.csv"), "code_sha256": code_sha(), "version": VERSION}
+    json.dump(s, open(f"{OUT}/symbol_continuity_summary.json", "w"), indent=1, default=str)
+    commit([f"{OUT}/symbol_continuity.csv", f"{OUT}/symbol_continuity_summary.json"], "phase 6C: symbol continuity")
+    print(json.dumps({k: v for k, v in s.items() if not k.endswith("sha256")}, default=str))
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+RS = r"(?:rs\.?|re\.?|inr)?\s*([0-9]+(?:\.[0-9]+)?)"
+
+
+def parse_factor(subject):
+    """Price factor for Stage 1 events. Convention: adjusted = raw x product of factors of events with ex-date AFTER the row date.
+    bonus a:b -> b/(a+b); split FV X->Y (Y<X) -> Y/X; consolidation FV X->Y (Y>X) -> Y/X. Returns (factor, parts) or (None, reason)."""
+    s = subject.lower().replace(",", " ")
+    parts, f = [], 1.0
+    for a, b in re.findall(r"bonus\s*(?:issue)?\s*(?:of)?\s*([0-9]+)\s*:\s*([0-9]+)", s):
+        a, b = int(a), int(b)
+        if a <= 0 or b <= 0:
+            return None, "bonus_ratio_invalid"
+        f *= b / (a + b)
+        parts.append(f"bonus {a}:{b} -> {b}/{a + b}")
+    if re.search(r"split|sub-?division|consolidat", s):
+        m = re.search(r"from\s*" + RS + r"[^0-9]*?to\s*" + RS, s) or re.search(RS + r"\s*/?-?\s*(?:per share)?\s*to\s*" + RS, s)
+        if not m:
+            return None, "fv_change_values_not_found"
+        x, y = float(m.group(1)), float(m.group(2))
+        if x <= 0 or y <= 0 or x == y:
+            return None, "fv_change_values_invalid"
+        kind = "split" if y < x else "consolidation"
+        if ("consolidat" in s) != (kind == "consolidation"):
+            return None, "fv_direction_conflicts_with_text"
+        f *= y / x
+        parts.append(f"{kind} FV {x:g}->{y:g} -> {y / x:g}")
+    if not parts:
+        return None, "no_stage1_event"
+    return f, "; ".join(parts)
+
+
+def factors():
+    local = dl("/tmp/fa", [CA, "cm_unified/cm_*.parquet"])
+    ca = pd.read_csv(f"{local}/{CA}", dtype=str, keep_default_na=False)
+    ca["exd"] = pd.to_datetime(ca.exDate, format="%d-%b-%Y", errors="coerce").dt.strftime("%Y-%m-%d")
+    st1 = ca[ca.subject.str.contains(r"bonus|split|sub-?division|consolidat", case=False, regex=True)].copy()
+    res = [parse_factor(s) for s in st1.subject]
+    st1["factor"] = [r[0] for r in res]
+    st1["derivation"] = [r[1] for r in res]
+    # one event per symbol + ex-date; identical factors from revised records collapse, conflicting ones stay unresolved
+    ev = []
+    for (sym, d), g in st1.groupby(["symbol", "exd"]):
+        fs = sorted({round(v, 10) for v in g.factor if v is not None})
+        status = "parsed" if len(fs) == 1 else ("conflicting_records" if len(fs) > 1 else "unparsed:" + g.derivation.iloc[0])
+        ev.append({"symbol": sym, "ex_date": d, "isin": g.isin.iloc[0], "series": g.series.iloc[0], "nse_subject": " || ".join(sorted(set(g.subject))),
+                   "nse_records": len(g), "announcement_date": next((x for x in g.caBroadcastDate if x.strip() not in ("", "-")), ""),
+                   "record_date": next((x for x in g.recDate if x.strip() not in ("", "-")), ""),
+                   "factor": fs[0] if len(fs) == 1 else "", "derivation": g.derivation.iloc[0] if len(fs) == 1 else "", "parse_status": status})
+    fe = pd.DataFrame(ev)
+    cm = load_cm(local, ("date", "symbol", "series", "close"))
+    cm = cm[cm.series.isin(["EQ", "BE", "BZ", "SM", "ST"])]
+    # one price per symbol-day: EQ first, then the others
+    pri = {"EQ": 0, "BE": 1, "BZ": 2, "SM": 3, "ST": 4}
+    cm["p"] = cm.series.map(pri)
+    cm = cm.sort_values(["symbol", "date", "p"]).drop_duplicates(["symbol", "date"])
+    by = {s: (g.date.tolist(), g.close.tolist()) for s, g in cm.groupby("symbol")}
+    import bisect
+    val = []
+    for r in fe.itertuples():
+        d, c = by.get(r.symbol, ([], []))
+        i = bisect.bisect_left(d, r.ex_date) if d else 0
+        if r.parse_status != "parsed":
+            val.append(("not_applied:" + r.parse_status, "", "", "", "", ""))
+            continue
+        if not d or i == 0 or i >= len(d):
+            val.append(("not_applied:no_cm_prices_around_ex_date", "", "", "", "", ""))
+            continue
+        pd_, pc, xd, xc = d[i - 1], c[i - 1], d[i], c[i]
+        implied = xc / pc if pc else None
+        f = float(r.factor)
+        if implied is None or implied <= 0:
+            val.append(("not_applied:bad_price", pd_, pc, xd, xc, ""))
+            continue
+        lf, li = math.log(f), math.log(implied)
+        resid = li - lf                          # ordinary market move left after the factor
+        closer_to_factor = abs(resid) < abs(li)  # the jump is better explained by the event than by no event
+        ok = closer_to_factor and abs(resid) <= math.log(1.35)
+        st = "applied:boundary_consistent" if ok else "not_applied:boundary_inconsistent"
+        if xd != r.ex_date:
+            st += "|first_session_after_ex_date"
+        val.append((st, pd_, pc, xd, xc, round(math.exp(resid) - 1, 4)))
+    fe[["status", "pre_session", "pre_close", "ex_session", "ex_close", "residual_move_after_factor"]] = pd.DataFrame(val, index=fe.index)
+    fe["applied"] = fe.status.str.startswith("applied")
+    fe["convention"] = "adjusted = raw x product(factor of applied events with ex_session > row date); prices before the event are multiplied, prices on/after ex_session unchanged; volume divided by the same product"
+    fe["availability"] = ["announcement_date recorded" if a else "announcement date not published by NSE; usable no earlier than ex_session"
+                          for a in fe.announcement_date]
+    fe["version"] = VERSION
+    os.makedirs(OUT, exist_ok=True)
+    fe.to_csv(f"{OUT}/adjustment_factors.csv", index=False)
+    s = {"nse_stage1_records": len(st1), "events": len(fe), "parse_status": fe.parse_status.value_counts().astype(int).to_dict(),
+         "status": fe.status.str.split("|").str[0].value_counts().astype(int).to_dict(), "applied": int(fe.applied.sum()),
+         "applied_by_year": fe[fe.applied].ex_date.str[:4].value_counts().sort_index().astype(int).to_dict(),
+         "applied_with_announcement_date": int((fe.applied & (fe.announcement_date != "")).sum()),
+         "ca_source_sha256": sha(f"{local}/{CA}"), "code_sha256": code_sha(), "version": VERSION}
+    json.dump(s, open(f"{OUT}/adjustment_factors_summary.json", "w"), indent=1, default=str)
+    commit([f"{OUT}/adjustment_factors.csv", f"{OUT}/adjustment_factors_summary.json"], "phase 6C: Stage 1 adjustment factors")
+    print(json.dumps({k: v for k, v in s.items() if not k.endswith("sha256")}, default=str))
+
+
+def adjusted():
+    local = dl("/tmp/ad", [f"{HF}/adjustment_factors.csv", "cm_unified/cm_*.parquet"])
+    fe = pd.read_csv(f"{local}/{HF}/adjustment_factors.csv", dtype=str, keep_default_na=False)
+    fe = fe[fe.applied == "True"]
+    ev = defaultdict(list)
+    for r in fe.itertuples():
+        ev[r.symbol].append((r.ex_session, float(r.factor)))
+    os.makedirs(f"{OUT}/cm_adjusted", exist_ok=True)
+    files, tot = [], Counter()
+    for f in sorted(glob.glob(f"{local}/cm_unified/cm_*.parquet")):
+        y = re.search(r"cm_(\d{4})", f).group(1)
+        df = pd.read_parquet(f)
+        d = df.date.astype(str).str[:10]
+        fac = pd.Series(1.0, index=df.index)
+        for sym in set(df.symbol) & set(ev):
+            m = df.symbol == sym
+            for xs, fv in ev[sym]:
+                fac[m & (d < xs)] *= fv
+        df["adj_factor"] = fac
+        for c in ("open", "high", "low", "close", "last", "prev_close"):
+            if c in df:
+                df[f"adj_{c}"] = pd.to_numeric(df[c], errors="coerce") * fac
+        df["adj_volume"] = pd.to_numeric(df.volume, errors="coerce") / fac
+        df["adjustment_version"] = VERSION
+        p = f"{OUT}/cm_adjusted/cm_adjusted_{y}.parquet"
+        df.to_parquet(p, index=False)
+        files.append(p)
+        tot["rows"] += len(df)
+        tot["rows_adjusted"] += int((fac != 1.0).sum())
+    s = {"rows": tot["rows"], "rows_with_factor_not_1": tot["rows_adjusted"], "events_applied": len(fe), "symbols": len(ev),
+         "description": "Adjusted for verified, recorded NSE splits, bonuses and consolidations only (Stage 1). Coverage before 2005 is incomplete. Not fully adjusted.",
+         "code_sha256": code_sha(), "factors_sha256": sha(f"{local}/{HF}/adjustment_factors.csv"), "version": VERSION}
+    json.dump(s, open(f"{OUT}/cm_adjusted/summary.json", "w"), indent=1)
+    files.append(f"{OUT}/cm_adjusted/summary.json")
+    commit(files, "phase 6C: cm_adjusted Stage 1 research series")
+    print(json.dumps({k: v for k, v in s.items() if not k.endswith("sha256")}))
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+def validate():
+    """Independent checks with separate parsing (csv module, own factor parser, own boundary test)."""
+    local = dl("/tmp/va", [f"{HF}/*.csv", f"{HF}/*.json", f"{HF}/cm_adjusted/*", CA, "cm_unified/cm_*.parquet", f"{B6}/probe/nse_symbolchange.csv"])
+    R = lambda n: list(csv.DictReader(open(f"{local}/{HF}/{n}", newline="", encoding="latin-1")))
+    res, fails = {}, []
+
+    def check(k, c, d=""):
+        res[k] = bool(c)
+        if not c:
+            fails.append(f"{k} {d}")
+    # labels: one label per record, 33 quarantined, no double quarantine, raw lines present
+    ex = R("cm_extreme_move_labels.csv")
+    keys = [(r["date"], r["symbol"], r["series"]) for r in ex]
+    check("extreme_one_label_per_record", len(keys) == len(set(keys)) == 3455, len(set(keys)))
+    q = [r for r in ex if r["action"] == "quarantine"]
+    check("spike_quarantine_count", len(q) + sum(r["action"] == "already_quarantined_phase3" for r in ex) == 33, len(q))
+    check("spike_quarantine_excludes_ca_record", all(r["nse_ca_subject"] == "" for r in q))
+    check("quarantine_log_equals_labels", {(r["date"], r["symbol"], r["series"]) for r in R("cm_spike_quarantine_log.csv")} == {(r["date"], r["symbol"], r["series"]) for r in q})
+    dl("/tmp/va", sorted({r["source_path"] for r in ex if r["source_path"]} | {r["source_path"] for r in R("prev_close_2001_07_02_labels.csv") if r["source_path"]}))
+    bad = 0
+    import zipfile, gzip
+    cache = {}
+    for r in ex + R("prev_close_2001_07_02_labels.csv"):
+        p = r["source_path"]
+        if not p:
+            bad += 1
+            continue
+        if p not in cache:
+            b = open(f"/tmp/va/{p}", "rb").read()
+            if p.endswith(".zip"):
+                b = zipfile.ZipFile(io.BytesIO(b)).read(zipfile.ZipFile(io.BytesIO(b)).namelist()[0])
+            elif p.endswith(".gz"):
+                b = gzip.decompress(b)
+            cache[p] = b.decode("latin-1").splitlines()
+        ln = cache[p][int(r["raw_line"]) - 1]
+        bad += ln != r["source_line"] or hashlib.sha256(open(f"/tmp/va/{p}", "rb").read()).hexdigest() != r["source_sha256"]
+    check("raw_lines_and_hashes_verified", bad == 0, bad)
+    pc = R("prev_close_2001_07_02_labels.csv")
+    check("prev_close_2001_07_02_count", len(pc) == 347, len(pc))
+    check("prev_close_linked_extreme_118", sum(r["extreme_flag_linked"] == "True" for r in pc) == 118)
+    check("index_moves_39", len(R("index_extreme_move_labels.csv")) == 39)
+    el = {r["symbol"]: r["label"] for r in R("early_ended_contract_labels.csv")}
+    check("early_ended_labels", el.get("AKRUTI") == "unresolved_fo_exit" and sum(v.startswith("documented_exception:symbol_change") for v in el.values()) == 3)
+
+    # factors: re-parse NSE text independently and recompute boundary checks from cm_unified
+    fe = R("adjustment_factors.csv")
+    def my_factor(t):
+        t = t.lower()
+        f, hit = 1.0, False
+        for a_, b_ in re.findall(r"bonus[^0-9]*([0-9]+)\s*:\s*([0-9]+)", t):
+            f, hit = f * int(b_) / (int(a_) + int(b_)), True
+        mm = re.search(r"split|sub-?division|consolidat", t)
+        if mm:
+            tail = t[mm.start():]
+            nums = re.findall(r"(?:rs|re)\.?\s*([0-9]+(?:\.[0-9]+)?)", tail) or re.findall(r"([0-9]+(?:\.[0-9]+)?)", tail)
+            if len(nums) >= 2:
+                f, hit = f * float(nums[1]) / float(nums[0]), True
+        return f if hit else None
+    mism = 0
+    for r in fe:
+        if r["parse_status"] == "parsed":
+            subs = r["nse_subject"].split(" || ")
+            vals = {round(v, 8) for v in (my_factor(s) for s in subs) if v is not None}
+            mism += not (len(vals) >= 1 and any(abs(v - float(r["factor"])) < 1e-6 for v in vals))
+    check("factors_reparsed_independently", mism == 0, mism)
+    cm = load_cm(local, ("date", "symbol", "series", "close", "volume"))
+    cm = cm[cm.series.isin(["EQ", "BE", "BZ", "SM", "ST"])]
+    pri = {"EQ": 0, "BE": 1, "BZ": 2, "SM": 3, "ST": 4}
+    cm = cm.assign(p=cm.series.map(pri)).sort_values(["symbol", "date", "p"]).drop_duplicates(["symbol", "date"])
+    idx = {s: g for s, g in cm.groupby("symbol")}
+    bmis = 0
+    for r in fe:
+        if not r["status"].startswith("applied"):
+            continue
+        g = idx[r["symbol"]]
+        pre = g[g.date < r["ex_date"]].tail(1)
+        post = g[g.date >= r["ex_date"]].head(1)
+        imp = float(post.close.iloc[0]) / float(pre.close.iloc[0])
+        resid = math.log(imp) - math.log(float(r["factor"]))
+        bmis += not (abs(resid) < abs(math.log(imp)) and abs(resid) <= math.log(1.35))
+    check("applied_events_boundary_recomputed", bmis == 0, bmis)
+    applied = [r for r in fe if r["applied"] == "True"]
+    check("applied_only_stage1_types", all(re.search(r"bonus|split|sub-?division|consolidat", r["nse_subject"], re.I) for r in applied))
+    # adjusted series: raw columns identical, factor recomputed independently, row counts equal
+    evs = defaultdict(list)
+    for r in applied:
+        evs[r["symbol"]].append((r["ex_session"], float(r["factor"])))
+    raw_cells_diff = rows = rows_bad = 0
+    for f in sorted(glob.glob(f"{local}/cm_unified/cm_*.parquet")):
+        y = re.search(r"cm_(\d{4})", f).group(1)
+        raw = pd.read_parquet(f)
+        adj = pd.read_parquet(f"{local}/{HF}/cm_adjusted/cm_adjusted_{y}.parquet")
+        rows += len(raw)
+        if len(raw) != len(adj):
+            fails.append(f"rows_{y}")
+            continue
+        for c in raw.columns:
+            a, b = raw[c].astype(str).values, adj[c].astype(str).values
+            raw_cells_diff += int((a != b).sum())
+        d = raw.date.astype(str).str[:10].values
+        sy = raw.symbol.values
+        want = [math.prod(fv for xs, fv in evs.get(s, ()) if dd < xs) for s, dd in zip(sy, d)]
+        rows_bad += int(sum(abs(w - g) > 1e-9 for w, g in zip(want, adj.adj_factor.values)))
+        cl = pd.to_numeric(raw.close, errors="coerce").values
+        rows_bad += int(sum(abs(c * w - a) > 1e-6 * max(1, abs(a)) for c, w, a in zip(cl, want, adj.adj_close.values) if c == c and a == a))
+    check("adjusted_raw_columns_identical", raw_cells_diff == 0, raw_cells_diff)
+    check("adjusted_factor_and_close_recomputed", rows_bad == 0, rows_bad)
+    res["adjusted_rows"] = rows
+    # symbols: every linked pair satisfies the rules; no symbol mapped to two successors
+    sm = R("symbol_continuity.csv")
+    links = [r for r in sm if r["join_histories"] == "True"]
+    check("links_old_unique", len({r["old_symbol"] for r in links}) == len(links))
+    check("links_timing", all(r["new_first_cm"] >= r["old_last_cm"] for r in links))
+    check("links_have_nse_record", all(r["nse_line"] != "" for r in links))
+    nse_rows = sum(1 for r in csv.reader(open(f"{local}/{B6}/probe/nse_symbolchange.csv", encoding="latin-1")) if len(r) >= 4) - 1
+    check("every_nse_record_classified", sum(1 for r in sm if r["nse_line"] != "") == nse_rows, nse_rows)
+    res["failures"], res["all_passed"] = fails, not fails
+    os.makedirs(OUT, exist_ok=True)
+    json.dump(res, open(f"{OUT}/validation.json", "w"), indent=1)
+    commit([f"{OUT}/validation.json"], "phase 6C: independent validation")
+    print(json.dumps(res))
+    if fails:
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    {"labels": labels, "completeness": completeness, "symbols": symbols, "factors": factors, "adjusted": adjusted, "validate": validate}[sys.argv[1]]()
