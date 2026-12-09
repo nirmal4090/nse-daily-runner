@@ -9,7 +9,7 @@ Raw files and cm_unified are never written. Outputs: repair/06c/ (one commit per
   python repair_6c.py adjusted      cm_adjusted research series (raw columns kept, adjusted columns added)
   python repair_6c.py validate      independent re-derivation of every output (csv module / separate parser)
 """
-import csv, glob, hashlib, io, json, math, os, re, sys, time
+import csv, glob, hashlib, io, json, math, os, re, sys
 from collections import Counter, defaultdict
 import pandas as pd
 from huggingface_hub import snapshot_download, CommitOperationAdd
@@ -295,94 +295,140 @@ def symbols():
 RS = r"(?:rs\.?|re\.?|inr)?\s*([0-9]+(?:\.[0-9]+)?)"
 
 
-def parse_factor(subject):
-    """Price factor for Stage 1 events. Convention: adjusted = raw x product of factors of events with ex-date AFTER the row date.
-    bonus a:b -> b/(a+b); split FV X->Y (Y<X) -> Y/X; consolidation FV X->Y (Y>X) -> Y/X. Returns (factor, parts) or (None, reason)."""
+def parse_components(subject):
+    """Stage 1 components of one NSE record. Convention: adjusted = raw x product of factors of events with ex-session AFTER the row date.
+    bonus a:b -> b/(a+b); split FV X->Y (Y<X) -> Y/X; consolidation FV X->Y (Y>X) -> Y/X.
+    Returns ({kind: factor}, derivation text) or ({}, reason). Bonus debentures / preference shares are not share bonuses."""
     s = subject.lower().replace(",", " ")
-    parts, f = [], 1.0
-    for a, b in re.findall(r"bonus\s*(?:issue)?\s*(?:of)?\s*([0-9]+)\s*:\s*([0-9]+)", s):
-        a, b = int(a), int(b)
-        if a <= 0 or b <= 0:
-            return None, "bonus_ratio_invalid"
-        f *= b / (a + b)
-        parts.append(f"bonus {a}:{b} -> {b}/{a + b}")
-    if re.search(r"split|sub-?division|consolidat", s):
-        m = re.search(r"from\s*" + RS + r"[^0-9]*?to\s*" + RS, s) or re.search(RS + r"\s*/?-?\s*(?:per share)?\s*to\s*" + RS, s)
+    comp, parts = {}, []
+    if re.search(r"bonus\s*(?:issue\s*of\s*)?(?:deb|ncd|pref|redeemable)", s) or re.search(r"bonus\s*\w*\s*debenture", s):
+        return {}, "bonus_debenture_or_preference_not_stage1"
+    bon = re.findall(r"bonus[^0-9:]{0,12}?([0-9]+)\s*:\s*([0-9]+)", s)
+    if len(set(bon)) > 1:
+        return {}, "more_than_one_bonus_ratio_in_text"
+    for a_, b_ in set(bon):
+        a_, b_ = int(a_), int(b_)
+        if a_ <= 0 or b_ <= 0:
+            return {}, "bonus_ratio_invalid"
+        comp["bonus"] = b_ / (a_ + b_)
+        parts.append(f"bonus {a_}:{b_} -> {b_}/{a_ + b_}")
+    mm = re.search(r"split|sub-?division|consolidat", s)
+    if mm:
+        m = re.search(r"from\s*" + RS + r"[^0-9]*?to\s*" + RS, s[mm.start():]) or re.search(RS + r"\s*/?-?\s*(?:per share)?\s*to\s*" + RS, s[mm.start():])
         if not m:
-            return None, "fv_change_values_not_found"
+            return {}, "fv_change_values_not_found"
         x, y = float(m.group(1)), float(m.group(2))
         if x <= 0 or y <= 0 or x == y:
-            return None, "fv_change_values_invalid"
+            return {}, "fv_change_values_invalid"
         kind = "split" if y < x else "consolidation"
         if ("consolidat" in s) != (kind == "consolidation"):
-            return None, "fv_direction_conflicts_with_text"
-        f *= y / x
+            return {}, "fv_direction_conflicts_with_text"
+        comp[kind] = y / x
         parts.append(f"{kind} FV {x:g}->{y:g} -> {y / x:g}")
+    if not comp:
+        return {}, "no_stage1_ratio_in_text"
+    return comp, "; ".join(parts)
+
+
+def price_series(cm_by_symbol, symbols):
+    """One close per day across the given symbols (same company: CA symbol, ISIN-sharing and linked predecessor symbols)."""
+    parts = [cm_by_symbol[s] for s in symbols if s in cm_by_symbol]
     if not parts:
-        return None, "no_stage1_event"
-    return f, "; ".join(parts)
+        return [], []
+    g = pd.concat(parts).sort_values(["date", "p"]).drop_duplicates("date")
+    return g.date.tolist(), g.close.tolist()
+
+
+def company_symbols(sym, isin, links_back, isin_syms):
+    out, todo = {sym}, [sym]
+    while todo:
+        x = todo.pop()
+        for y in links_back.get(x, ()):
+            if y not in out:
+                out.add(y)
+                todo.append(y)
+    out |= isin_syms.get(isin, set())
+    return sorted(out)
 
 
 def factors():
-    local = dl("/tmp/fa", [CA, "cm_unified/cm_*.parquet"])
+    local = dl("/tmp/fa", [CA, "cm_unified/cm_*.parquet", f"{HF}/symbol_continuity.csv"])
     ca = pd.read_csv(f"{local}/{CA}", dtype=str, keep_default_na=False)
     ca["exd"] = pd.to_datetime(ca.exDate, format="%d-%b-%Y", errors="coerce").dt.strftime("%Y-%m-%d")
     st1 = ca[ca.subject.str.contains(r"bonus|split|sub-?division|consolidat", case=False, regex=True)].copy()
-    res = [parse_factor(s) for s in st1.subject]
-    st1["factor"] = [r[0] for r in res]
-    st1["derivation"] = [r[1] for r in res]
-    # one event per symbol + ex-date; identical factors from revised records collapse, conflicting ones stay unresolved
-    ev = []
-    for (sym, d), g in st1.groupby(["symbol", "exd"]):
-        fs = sorted({round(v, 10) for v in g.factor if v is not None})
-        status = "parsed" if len(fs) == 1 else ("conflicting_records" if len(fs) > 1 else "unparsed:" + g.derivation.iloc[0])
-        ev.append({"symbol": sym, "ex_date": d, "isin": g["isin"].iloc[0], "series": g.series.iloc[0], "nse_subject": " || ".join(sorted(set(g.subject))),
-                   "nse_records": len(g), "announcement_date": next((x for x in g.caBroadcastDate if x.strip() not in ("", "-")), ""),
-                   "record_date": next((x for x in g.recDate if x.strip() not in ("", "-")), ""),
-                   "factor": fs[0] if len(fs) == 1 else "", "derivation": g.derivation.iloc[0] if len(fs) == 1 else "", "parse_status": status})
-    fe = pd.DataFrame(ev)
-    cm = load_cm(local, ("date", "symbol", "series", "close"))
+    pc = [parse_components(x) for x in st1.subject]
+    st1["components"] = [json.dumps(c[0]) for c in pc]
+    st1["derivation"] = [c[1] for c in pc]
+    sc = pd.read_csv(f"{local}/{HF}/symbol_continuity.csv", dtype=str, keep_default_na=False)
+    links_back = defaultdict(set)
+    for r in sc[sc.join_histories == "True"].itertuples():
+        links_back[r.new_symbol].add(r.old_symbol)
+    cm = load_cm(local, ("date", "symbol", "series", "isin", "close"))
     cm = cm[cm.series.isin(["EQ", "BE", "BZ", "SM", "ST"])]
-    # one price per symbol-day: EQ first, then the others
+    isin_syms = defaultdict(set)
+    for i_, s_ in cm[cm["isin"].fillna("") != ""][["isin", "symbol"]].drop_duplicates().itertuples(index=False):
+        isin_syms[i_].add(s_)
     pri = {"EQ": 0, "BE": 1, "BZ": 2, "SM": 3, "ST": 4}
     cm["p"] = cm.series.map(pri)
     cm = cm.sort_values(["symbol", "date", "p"]).drop_duplicates(["symbol", "date"])
-    by = {s: (g.date.tolist(), g.close.tolist()) for s, g in cm.groupby("symbol")}
+    cm_by_symbol = {s: g[["date", "close", "p"]] for s, g in cm.groupby("symbol")}
     import bisect
-    val = []
-    for r in fe.itertuples():
-        d, c = by.get(r.symbol, ([], []))
-        i = bisect.bisect_left(d, r.ex_date) if d else 0
-        if r.parse_status != "parsed":
-            val.append(("not_applied:" + r.parse_status, "", "", "", "", ""))
-            continue
-        if not d or i == 0 or i >= len(d):
-            val.append(("not_applied:no_cm_prices_around_ex_date", "", "", "", "", ""))
-            continue
-        pd_, pc, xd, xc = d[i - 1], c[i - 1], d[i], c[i]
-        implied = xc / pc if pc else None
-        f = float(r.factor)
-        if implied is None or implied <= 0:
-            val.append(("not_applied:bad_price", pd_, pc, xd, xc, ""))
-            continue
-        lf, li = math.log(f), math.log(implied)
-        resid = li - lf                          # ordinary market move left after the factor
-        closer_to_factor = abs(resid) < abs(li)  # the jump is better explained by the event than by no event
-        ok = closer_to_factor and abs(resid) <= math.log(1.35)
-        st = "applied:boundary_consistent" if ok else "not_applied:boundary_inconsistent"
-        if xd != r.ex_date:
-            st += "|first_session_after_ex_date"
-        val.append((st, pd_, pc, xd, xc, round(math.exp(resid) - 1, 4)))
-    fe[["status", "pre_session", "pre_close", "ex_session", "ex_close", "residual_move_after_factor"]] = pd.DataFrame(val, index=fe.index)
+    ev = []
+    for (sym, d), g in st1.groupby(["symbol", "exd"]):
+        kinds = defaultdict(set)
+        for c in g.components:
+            for k, v in json.loads(c).items():
+                kinds[k].add(round(v, 10))
+        reasons = sorted({x for x, c in zip(g.derivation, g.components) if c == "{}"})
+        if any(len(v) > 1 for v in kinds.values()):
+            ps, f, der = "conflicting_records", None, "conflicting ratios for the same event type"
+        elif kinds:
+            f = math.prod(next(iter(v)) for v in kinds.values())
+            ps, der = "parsed", "; ".join(sorted({x for x, c in zip(g.derivation, g.components) if c != "{}"}))
+        else:
+            ps, f, der = "unparsed:" + "|".join(reasons), None, ""
+        isin = g["isin"].iloc[0]
+        syms = company_symbols(sym, isin, links_back, isin_syms)
+        rec = {"symbol": sym, "ex_date": d, "isin": isin, "series": g.series.iloc[0], "nse_subject": " || ".join(sorted(set(g.subject))),
+               "nse_records": len(g), "components": json.dumps({k: sorted(v) for k, v in kinds.items()}),
+               "announcement_date": next((x for x in g.caBroadcastDate if x.strip() not in ("", "-")), ""),
+               "record_date": next((x for x in g.recDate if x.strip() not in ("", "-")), ""),
+               "factor": "" if f is None else f, "derivation": der, "parse_status": ps, "apply_symbols": "|".join(syms),
+               "status": "", "pre_session": "", "pre_close": "", "ex_session": "", "ex_close": "", "residual_move_after_factor": ""}
+        dts, cls_ = price_series(cm_by_symbol, syms)
+        i = bisect.bisect_left(dts, d) if dts else 0
+        if ps != "parsed":
+            rec["status"] = "not_applied:" + ps
+        elif not dts or i == 0 or i >= len(dts):
+            rec["status"] = "not_applied:no_cm_prices_around_ex_date"
+        else:
+            pc_, xc = cls_[i - 1], cls_[i]
+            implied = xc / pc_ if pc_ else 0
+            if implied <= 0:
+                rec["status"] = "not_applied:bad_price"
+            else:
+                resid = math.log(implied) - math.log(f)
+                ok = abs(resid) < abs(math.log(implied)) and abs(resid) <= math.log(1.35)
+                rec["status"] = ("applied:boundary_consistent" if ok else "not_applied:boundary_inconsistent") + ("|first_session_after_ex_date" if dts[i] != d else "")
+                rec.update(pre_session=dts[i - 1], pre_close=pc_, ex_session=dts[i], ex_close=xc, residual_move_after_factor=round(math.exp(resid) - 1, 4))
+        ev.append(rec)
+    fe = pd.DataFrame(ev)
+    # the same event recorded under two symbols of one company must be applied once
+    fe["company_key"] = [i if i else a for i, a in zip(fe["isin"], fe.apply_symbols)]
+    app = fe.status.str.startswith("applied")
+    dup = app & fe[app].duplicated(["company_key", "ex_session", "factor"], keep="first").reindex(fe.index, fill_value=False)
+    fe.loc[dup, "status"] = "not_applied:duplicate_of_same_company_event"
     fe["applied"] = fe.status.str.startswith("applied")
-    fe["convention"] = "adjusted = raw x product(factor of applied events with ex_session > row date); prices before the event are multiplied, prices on/after ex_session unchanged; volume divided by the same product"
-    fe["availability"] = ["announcement_date recorded" if a else "announcement date not published by NSE; usable no earlier than ex_session"
+    fe["convention"] = ("adjusted = raw x product(factor of applied events with ex_session > row date) over apply_symbols; prices before the "
+                        "event are multiplied, prices on/after ex_session unchanged; volume divided by the same product")
+    fe["availability"] = ["announcement_date recorded" if a else "NSE gives no announcement date; treat as known no earlier than ex_session"
                           for a in fe.announcement_date]
     fe["version"] = VERSION
     os.makedirs(OUT, exist_ok=True)
     fe.to_csv(f"{OUT}/adjustment_factors.csv", index=False)
     s = {"nse_stage1_records": len(st1), "events": len(fe), "parse_status": fe.parse_status.value_counts().astype(int).to_dict(),
          "status": fe.status.str.split("|").str[0].value_counts().astype(int).to_dict(), "applied": int(fe.applied.sum()),
+         "applied_via_other_symbol": int((fe.applied & fe.apply_symbols.str.contains("\\|")).sum()),
          "applied_by_year": fe[fe.applied].ex_date.str[:4].value_counts().sort_index().astype(int).to_dict(),
          "applied_with_announcement_date": int((fe.applied & (fe.announcement_date != "")).sum()),
          "ca_source_sha256": sha(f"{local}/{CA}"), "code_sha256": code_sha(), "version": VERSION}
@@ -397,7 +443,8 @@ def adjusted():
     fe = fe[fe.applied == "True"]
     ev = defaultdict(list)
     for r in fe.itertuples():
-        ev[r.symbol].append((r.ex_session, float(r.factor)))
+        for sy in r.apply_symbols.split("|"):
+            ev[sy].append((r.ex_session, float(r.factor)))
     os.makedirs(f"{OUT}/cm_adjusted", exist_ok=True)
     files, tot = [], Counter()
     for f in sorted(glob.glob(f"{local}/cm_unified/cm_*.parquet")):
@@ -444,6 +491,9 @@ def validate():
     ex = R("cm_extreme_move_labels.csv")
     keys = [(r["date"], r["symbol"], r["series"]) for r in ex]
     check("extreme_one_label_per_record", len(keys) == len(set(keys)) == 3455, len(set(keys)))
+    oh = [r for r in ex if r["ohlc_consistent"] == "False"]
+    res["ohlc_inconsistent_rows"] = len(oh)
+    check("ohlc_inconsistent_are_no_trade_rows", all(float(r["open"]) == float(r["high"]) == float(r["low"]) == 0 for r in oh), len(oh))
     q = [r for r in ex if r["action"] == "quarantine"]
     check("spike_quarantine_count", len(q) + sum(r["action"] == "already_quarantined_phase3" for r in ex) == 33, len(q))
     check("spike_quarantine_excludes_ca_record", all(r["nse_ca_subject"] == "" for r in q))
@@ -476,24 +526,29 @@ def validate():
 
     # factors: re-parse NSE text independently and recompute boundary checks from cm_unified
     fe = R("adjustment_factors.csv")
-    def my_factor(t):
+    def my_kinds(t):
         t = t.lower()
-        f, hit = 1.0, False
-        for a_, b_ in re.findall(r"bonus[^0-9]*([0-9]+)\s*:\s*([0-9]+)", t):
-            f, hit = f * int(b_) / (int(a_) + int(b_)), True
+        if "deb" in t or "preference" in t:
+            return {}
+        k = {}
+        for a_, b_ in re.findall(r"bonus[^0-9:]*?([0-9]+)\s*:\s*([0-9]+)", t):
+            k["bonus"] = int(b_) / (int(a_) + int(b_))
         mm = re.search(r"split|sub-?division|consolidat", t)
         if mm:
             tail = t[mm.start():]
             nums = re.findall(r"(?:rs|re)\.?\s*([0-9]+(?:\.[0-9]+)?)", tail) or re.findall(r"([0-9]+(?:\.[0-9]+)?)", tail)
             if len(nums) >= 2:
-                f, hit = f * float(nums[1]) / float(nums[0]), True
-        return f if hit else None
+                k["fv"] = float(nums[1]) / float(nums[0])
+        return k
     mism = 0
     for r in fe:
         if r["parse_status"] == "parsed":
-            subs = r["nse_subject"].split(" || ")
-            vals = {round(v, 8) for v in (my_factor(s) for s in subs) if v is not None}
-            mism += not (len(vals) >= 1 and any(abs(v - float(r["factor"])) < 1e-6 for v in vals))
+            kk = defaultdict(set)
+            for sub in r["nse_subject"].split(" || "):
+                for k_, v_ in my_kinds(sub).items():
+                    kk[k_].add(round(v_, 8))
+            ok = all(len(v) == 1 for v in kk.values()) and kk and abs(math.prod(next(iter(v)) for v in kk.values()) - float(r["factor"])) < 1e-6
+            mism += not ok
     check("factors_reparsed_independently", mism == 0, mism)
     cm = load_cm(local, ("date", "symbol", "series", "close", "volume"))
     cm = cm[cm.series.isin(["EQ", "BE", "BZ", "SM", "ST"])]
@@ -504,7 +559,7 @@ def validate():
     for r in fe:
         if not r["status"].startswith("applied"):
             continue
-        g = idx[r["symbol"]]
+        g = pd.concat([idx[x] for x in r["apply_symbols"].split("|") if x in idx]).sort_values(["date", "p"]).drop_duplicates("date")
         pre = g[g.date < r["ex_date"]].tail(1)
         post = g[g.date >= r["ex_date"]].head(1)
         imp = float(post.close.iloc[0]) / float(pre.close.iloc[0])
@@ -516,7 +571,9 @@ def validate():
     # adjusted series: raw columns identical, factor recomputed independently, row counts equal
     evs = defaultdict(list)
     for r in applied:
-        evs[r["symbol"]].append((r["ex_session"], float(r["factor"])))
+        for x in r["apply_symbols"].split("|"):
+            evs[x].append((r["ex_session"], float(r["factor"])))
+    check("applied_events_unique_per_company", len({(r["company_key"], r["ex_session"]) for r in applied}) == len(applied))
     raw_cells_diff = rows = rows_bad = 0
     for f in sorted(glob.glob(f"{local}/cm_unified/cm_*.parquet")):
         y = re.search(r"cm_(\d{4})", f).group(1)
