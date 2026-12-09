@@ -17,7 +17,7 @@ CHK = "repair/06_reference"
 P4Q = "repair/04_fo/implementation/quarantine_log.csv"
 OUT = "impl"
 EXPECT = {"holiday": 659, "closure": 397, "redated": 338, "no_successor": 4, "seen_after": 424,
-          "not_computed": 211, "rounding": 340, "vix_unresolved": 5, "nifty_it": 194, "ohlc_unresolved": 21,
+          "not_computed": 211, "rounding": 340, "vix_unresolved": 5, "nifty_it": 193, "ohlc_unresolved": 22,
           "p_rounding": 1959, "p_total": 23, "p_offset": 5, "p_empty": 2}
 
 
@@ -242,7 +242,8 @@ def implement():
                 n = next(i + 1 for i, ln in enumerate(L) if ln.split(",")[0].strip().strip('"') == r["key"])
                 sline = L[n - 1]
             rec.update(raw_line=n, source_line=sline)
-            if r["dataset"] == "NIFTY_IT":
+            v = [num(x) for x in sline.split(",")[1:5]] if p.startswith("index_history/") else [None] * 4
+            if r["dataset"] == "NIFTY_IT" and None not in v and v[3] < v[2] and v[3] * 5 < v[0]:
                 rec.update(label="quarantine:index_history_scale_inconsistency", action="quarantine", use_in_returns="False",
                            reason="close is about 1/10 of open/high/low (2003-08 to 2005); no second source in the dataset")
                 qlog.append(rec)
@@ -620,13 +621,13 @@ def register():
          ev + "index_labels.csv", "Daily file vs history differ by 0.01", "None"),
         ("P6-index_vix_difference", "index", 5, "open", "unresolved", ev + "index_labels.csv", "Differences 0.03-1.01; no authoritative source",
          "Needs NSE source"),
-        ("P6-index_nifty_it_scale", "index", 194, "quarantined", "quarantine:index_history_scale_inconsistency", ev + "index_quarantine_log.csv",
+        ("P6-index_nifty_it_scale", "index", 193, "quarantined", "quarantine:index_history_scale_inconsistency", ev + "index_quarantine_log.csv",
          "Approved quarantine; original values and lines kept", "Reinstate only with an authoritative second source"),
         ("P6-index_cnx_alpha_second_series", "index", 1, "quarantined", "quarantine:index_second_series_same_name", ev + "index_quarantine_log.csv",
          "1,572.9 line (2013-02-08, raw line 34); 4,713.18 kept", "None"),
         ("P6-index_gsec10_duplicate", "index", 1, "closed", "duplicate_removal", ev + "index_duplicate_removal_audit.csv",
          "Removed from clean output only; raw line 48 kept", "None"),
-        ("P6-index_ohlc_unresolved", "index", 21, "open", "unresolved", ev + "index_labels.csv", "No authoritative second source", "Needs NSE source"),
+        ("P6-index_ohlc_unresolved", "index", 22, "open", "unresolved", ev + "index_labels.csv", "21 + NIFTY_IT 2005-12-16 (open below low, not the scale issue); no authoritative second source", "Needs NSE source"),
         ("P6-participant_total_rounding", "participant", 1959, "closed", "documented_exception:nse_total_rounding", ev + "participant_labels.csv",
          "NSE totals off by 1-2 contracts", "None"),
         ("P6-participant_total_mismatch", "participant", 23, "quarantined", "quarantine:participant_total_mismatch",
