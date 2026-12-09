@@ -367,5 +367,37 @@ def ca_match():
     print(json.dumps(out, default=str))
 
 
+def early():
+    """The 4 early-ended contracts: evidence flags only in the log (index = position in EARLY)."""
+    local = dl("/tmp/ea", [f"{HF}/early_ended_contracts_evidence.csv", f"{HF}/sources/nse_corporate_actions/all.csv", f"{HF}/fo_stock_eligibility_spells.csv",
+                           f"{HF}/probe/nse_symbolchange.csv", f"{HF}/probe/nse_delisted.csv", f"{HF}/probe/nse_namechange.csv"])
+    ev = pd.read_csv(f"{local}/{HF}/early_ended_contracts_evidence.csv", dtype=str, keep_default_na=False)
+    ca = pd.read_csv(f"{local}/{HF}/sources/nse_corporate_actions/all.csv", dtype=str, keep_default_na=False)
+    ca["date"] = pd.to_datetime(ca.exDate, format="%d-%b-%Y", errors="coerce")
+    sc = open(f"{local}/{HF}/probe/nse_symbolchange.csv", encoding="latin-1").read().upper()
+    dlist = open(f"{local}/{HF}/probe/nse_delisted.csv", encoding="latin-1").read().upper()
+    nc = open(f"{local}/{HF}/probe/nse_namechange.csv", encoding="latin-1").read().upper()
+    rows, log = [], []
+    for i, r in enumerate(ev.itertuples(), 1):
+        exp = pd.Timestamp(r.labelled_expiry)
+        near = ca[(ca.symbol == r.symbol) & (ca.date >= exp - pd.Timedelta(days=200)) & (ca.date <= exp + pd.Timedelta(days=200))]
+        fo_end = r.fo_spells.split("|")[-1].split("..")[-1] if r.fo_spells else ""
+        rec = {"symbol": r.symbol, "labelled_expiry": r.labelled_expiry, "fo_last_futstk_session": fo_end,
+               "cm_eq_last": r.cm_eq_last, "cm_rows_after_fo_end": r.cm_rows_after_fo_end, "isins": r.isins,
+               "other_symbols_same_isin": r.other_symbols_same_isin,
+               "nse_ca_within_200d": " || ".join(f"{d:%Y-%m-%d} {s}" for d, s in zip(near.date, near.subject)),
+               "in_nse_symbolchange_file": f",{r.symbol}," in sc or sc.startswith(f"{r.symbol},") or f"\n{r.symbol}," in sc,
+               "in_nse_delisted_file": f",{r.symbol}," in dlist or f"\n{r.symbol}," in dlist,
+               "in_nse_namechange_file": f",{r.symbol}," in nc or f"\n{r.symbol}," in nc}
+        rows.append(rec)
+        log.append({"n": i, "ca_records_near": len(near), "cm_continues_after_fo_end": str(r.cm_rows_after_fo_end) not in ("", "0"),
+                    "isin_shared_with_other_symbol": bool(r.other_symbols_same_isin), "symbolchange": rec["in_nse_symbolchange_file"],
+                    "delisted": rec["in_nse_delisted_file"], "namechange": rec["in_nse_namechange_file"]})
+    os.makedirs(OUT, exist_ok=True)
+    pd.DataFrame(rows).to_csv(f"{OUT}/early_ended_contracts_investigation.csv", index=False)
+    commit([f"{OUT}/early_ended_contracts_investigation.csv"], "phase 6B audit: early-ended contracts investigation")
+    print(json.dumps(log))
+
+
 if __name__ == "__main__":
-    {"cm": cm, "fo": fo, "probe": probe, "ca_fetch": ca_fetch, "ca_match": ca_match}[sys.argv[1]]()
+    {"cm": cm, "fo": fo, "probe": probe, "ca_fetch": ca_fetch, "ca_match": ca_match, "early": early}[sys.argv[1]]()
