@@ -256,14 +256,27 @@ def expiry():
     ex["last_seen_after_expiry"] = ex.last_seen > ex.expiry
     sl = sorted(sessions)
     nxt = {d: sl[i + 1] for i, d in enumerate(sl[:-1])}
+    import bisect
+    def prev_session(d):
+        i = bisect.bisect_left(sl, d)
+        return sl[i - 1] if i else None
+    closures = {"2005-07-28", "2008-11-27"}
     def kind(r):
         if r.future:
             return "future_expiry (not yet checkable)"
         if r.is_session:
             return "expiry_is_trading_session"
-        return "expiry_not_a_session"
+        if r.expiry in closures:
+            return "closure_expiry_held_next_session"
+        ps = prev_session(r.expiry)
+        if r.last_seen == ps:
+            return "label_on_holiday_contract_ended_previous_session"
+        if r.last_seen < (ps or ""):
+            return "contract_withdrawn_or_untraded_before_expiry"
+        return "unresolved"
     ex["outcome"] = ex.apply(kind, axis=1)
-    bad = ex[ex.outcome == "expiry_not_a_session"]
+    bad = ex[ex.outcome == "unresolved"]
+    wd = ex[ex.outcome == "contract_withdrawn_or_untraded_before_expiry"]
     os.makedirs("ex", exist_ok=True)
     ex.to_csv("ex/expiry_checks.csv", index=False)
     # weekday regime per index symbol and year (monthly + weekly), for review against NSE circulars
@@ -271,7 +284,10 @@ def expiry():
     reg = past.groupby(["symbol", past.expiry.str[:4], "kind", "weekday"]).size().rename("n").reset_index()
     reg.to_csv("ex/index_expiry_weekdays.csv", index=False)
     s = {"expiries": len(ex), "outcome": ex.outcome.value_counts().astype(int).to_dict(),
-         "not_a_session_examples": bad.head(20)[["symbol", "expiry", "weekday", "kind", "last_seen", "last_traded"]].to_dict("records"),
+         "unresolved_examples": bad.head(20)[["symbol", "expiry", "weekday", "kind", "last_seen", "last_traded"]].to_dict("records"),
+         "withdrawn_examples": wd.head(15)[["symbol", "expiry", "kind", "first_seen", "last_seen", "last_traded"]].to_dict("records"),
+         "withdrawn_by_kind": wd.kind.value_counts().astype(int).to_dict(),
+         "holiday_label_dates": ex[ex.outcome == "label_on_holiday_contract_ended_previous_session"].expiry.value_counts().head(15).astype(int).to_dict(),
          "last_seen_after_expiry": int((ex.last_seen_after_expiry & ~ex.future).sum()),
          "last_seen_after_expiry_dates": ex[ex.last_seen_after_expiry & ~ex.future].expiry.value_counts().head(10).astype(int).to_dict(),
          "traded_after_expiry": int((~ex.last_traded_le_expiry & ex.last_traded.notna()).sum())}
