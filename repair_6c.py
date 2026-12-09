@@ -824,10 +824,200 @@ def press_scan():
         rows.append({"file": os.path.relpath(f, f"{local}/{HF}/press"), "release": name.replace(".ocr", ""), "n50_hits": len(hits), "change_words": kw,
                      "dummy": bool(re.search(r"dummy|spun[- ]off|temporar", t, re.I)),
                      "context": " || ".join(t[max(0, h - 250):h + 350] for h in hits[:6])})
+    os.makedirs(f"{OUT}/press", exist_ok=True)
     pd.DataFrame(rows).to_csv(f"{OUT}/press/nifty50_scan.csv", index=False)
     commit([f"{OUT}/press/nifty50_scan.csv"], "phase 6C: Nifty 50 mentions scan of all press releases")
     print(json.dumps({"files": len(rows), "with_hits": sum(r["n50_hits"] > 0 for r in rows)}))
 
 
+# ----------------------------------------------------------------------------------------------------------------------
+MEM = "index_membership"
+
+
+def _release_meta(local):
+    """release key -> (pdf file, sha256, release_date, title), and release key -> text (layout + OCR)."""
+    meta, text = {}, {}
+    for f, sub in ((f"{local}/{HF}/press/index_change_releases.csv", "pdf"), (f"{local}/{HF}/press/other_releases.csv", "pdf_other")):
+        if not os.path.exists(f):
+            continue
+        for r in csv.DictReader(open(f, newline="")):
+            if r["pdf"]:
+                meta[r["pdf"][:-4]] = {"pdf": f"{HF}/press/{sub}/{r['pdf']}", "sha256": r["sha256"], "release_date": r["release_date"], "title": r["title"]}
+    for f in glob.glob(f"{local}/{HF}/press/layout*/*.txt"):
+        k = os.path.basename(f)[:-4].replace(".ocr", "")
+        text[k] = text.get(k, "") + " " + re.sub(r"\s+", " ", open(f, encoding="utf-8", errors="replace").read())
+    return meta, text
+
+
+def membership():
+    """Nifty 50 historical membership: walk back from today's published list through documented changes (reference_data/nifty50_changes.csv)."""
+    import bisect
+    local = dl("/tmp/mb", [f"{HF}/press/index_change_releases.csv", f"{HF}/press/other_releases.csv", f"{HF}/press/layout/*", f"{HF}/press/layout_other/*",
+                           f"{B6}/probe/niftyindices_nifty50_current.csv", f"{HF}/symbol_continuity.csv", "cm_unified/cm_*.parquet"])
+    meta, text = _release_meta(local)
+    ch = pd.read_csv("reference_data/nifty50_changes.csv", dtype=str, keep_default_na=False)
+    ren_man = pd.read_csv("reference_data/nifty50_symbol_renames.csv", dtype=str, keep_default_na=False) if os.path.exists("reference_data/nifty50_symbol_renames.csv") else pd.DataFrame(columns=["old_symbol", "new_symbol", "first_session", "evidence"])
+    cur = pd.read_csv(f"{local}/{B6}/probe/niftyindices_nifty50_current.csv", dtype=str, keep_default_na=False)
+    cur.columns = [c.strip() for c in cur.columns]
+    now = sorted(cur["Symbol"].str.strip())
+    cm = load_cm(local, ("date", "symbol", "series", "isin"))
+    cm = cm[cm.series.isin(["EQ", "BE", "BZ"])]
+    sessions = sorted(cm.date.unique())
+    by_sym = {s: sorted(g.date.unique()) for s, g in cm.groupby("symbol")}
+    isin_of = cm[cm.isin.astype(str).str.len() == 12].groupby("symbol").isin.agg(lambda x: x.value_counts().index[0]).to_dict()
+
+    def traded(sym, a, b):
+        d = by_sym.get(sym, [])
+        i = bisect.bisect_left(d, a)
+        return i < len(d) and d[i] < b
+
+    def shift(d, days):
+        return (pd.Timestamp(d) + pd.Timedelta(days=days)).strftime("%Y-%m-%d")
+
+    # 1. resolve each documented change to the symbol traded at the time; evidence checks
+    res = []
+    for r in ch.itertuples():
+        cands = [c for c in r.symbol_candidates.split("|") if c]
+        temp = "temporary" in r.note or "spun-off" in r.company_name
+        win = (shift(r.effective_date, -45), r.effective_date) if r.action == "exclude" else (r.effective_date, shift(r.effective_date, 45))
+        sym = next((c for c in cands if traded(c, *win)), "")
+        how = "cm_trading_in_window" if sym else ""
+        if not sym and temp:
+            sym, how = cands[0], "not_yet_listed_spun_off_entity"
+        diag = ""
+        if not sym:
+            pre = cands[0][:3]
+            diag = "|".join(sorted({s for s, d in by_sym.items() if s.startswith(pre) and traded(s, *win)}))[:300]
+        rel = meta.get(r.release, {})
+        rev = meta.get(r.revision_release, {}) if r.revision_release else {}
+        t = text.get(r.release, "") + " " + (text.get(r.revision_release, "") if r.revision_release else "")
+        word = re.sub(r"[^A-Za-z]", "", r.company_name.split()[0]).lower()
+        name_found = bool(word) and word[:5] in re.sub(r"[^A-Za-z]", "", t).lower()
+        res.append({**r._asdict(), "symbol": sym, "symbol_resolved_by": how, "symbol_diagnostic": diag,
+                    "release_pdf": rel.get("pdf", ""), "release_sha256": rel.get("sha256", ""), "release_listed_date": rel.get("release_date", ""),
+                    "revision_pdf": rev.get("pdf", ""), "revision_sha256": rev.get("sha256", ""),
+                    "company_named_in_release_text": name_found})
+    rs = pd.DataFrame(res).drop(columns=["Index"])
+
+    # 2. renames that affect constituents: approved continuity links + documented manual renames
+    sc = pd.read_csv(f"{local}/{HF}/symbol_continuity.csv", dtype=str, keep_default_na=False)
+    links = sc[sc.join_histories == "True"][["old_symbol", "new_symbol", "new_first_cm"]].rename(columns={"new_first_cm": "first_session"})
+    links["source"] = "symbol_continuity:linked"
+    rm = ren_man.rename(columns={})[["old_symbol", "new_symbol", "first_session"]].assign(source="reference_data/nifty50_symbol_renames.csv")
+    renames = pd.concat([links, rm], ignore_index=True)
+
+    # 3. walk back
+    ev = defaultdict(lambda: {"inc": [], "exc": [], "ren": []})
+    for r in rs.itertuples():
+        if r.symbol:
+            ev[r.effective_date]["inc" if r.action == "include" else "exc"].append(r)
+    for r in renames.itertuples():
+        ev[r.first_session]["ren"].append(r)
+    first_cm = sessions[0]
+    start = max(first_cm, "1998-10-07")
+    members = set(now)
+    errors, log, intervals = [], [], []      # intervals: (from_date, to_date_exclusive, frozenset)
+    hi = "9999-12-31"
+    for d in sorted(ev, reverse=True):
+        if d <= start:
+            break
+        e = ev[d]
+        relevant_ren = [x for x in e["ren"] if x.new_symbol in members]
+        if not (e["inc"] or e["exc"] or relevant_ren):
+            continue
+        intervals.append((d, hi, frozenset(members)))
+        for x in e["inc"]:
+            if x.symbol not in members:
+                errors.append({"date": d, "check": "undo_inclusion_symbol_absent", "symbol": x.symbol, "release": x.release})
+            members.discard(x.symbol)
+        for x in e["exc"]:
+            if x.symbol in members:
+                errors.append({"date": d, "check": "undo_exclusion_symbol_already_present", "symbol": x.symbol, "release": x.release})
+            members.add(x.symbol)
+        for x in relevant_ren:
+            members.discard(x.new_symbol)
+            members.add(x.old_symbol)
+        log.append({"date": d, "size_from_date": len(intervals[-1][2]), "size_before_date": len(members), "inclusions": len(e["inc"]), "exclusions": len(e["exc"]),
+                    "renames": "|".join(f"{x.old_symbol}>{x.new_symbol}" for x in relevant_ren)})
+        hi = d
+    intervals.append((start, hi, frozenset(members)))
+    intervals.sort()
+
+    # expected size: 50, plus one per documented extra security (DVR, temporary spun-off entity)
+    extra = []
+    for sym in ("TATAMTRDVR",) + tuple(rs[rs.note.str.contains("temporary")].symbol.unique()):
+        inc = rs[(rs.symbol == sym) & (rs.action == "include")].effective_date.min()
+        exc = rs[(rs.symbol == sym) & (rs.action == "exclude")].effective_date.max()
+        if inc:
+            extra.append((inc, exc or "9999-12-31"))
+    for a, b, m in intervals:
+        exp = 50 + sum(1 for x, y in extra if x <= a < y)
+        if len(m) != exp:
+            errors.append({"date": a, "check": f"size_{len(m)}_expected_{exp}", "symbol": "", "release": ""})
+
+    # 4. spells
+    inc_by = {(r.symbol, r.effective_date): r for r in rs[rs.action == "include"].itertuples()}
+    exc_by = {(r.symbol, r.effective_date): r for r in rs[rs.action == "exclude"].itertuples()}
+    ren_new = {(r.new_symbol, r.first_session): r for r in renames.itertuples()}
+    ren_old = {(r.old_symbol, r.first_session): r for r in renames.itertuples()}
+    spells, open_ = [], {}
+    for a, b, m in intervals:
+        for s_ in m - set(open_):
+            open_[s_] = a
+        for s_ in [x for x in open_ if x not in m]:
+            spells.append((s_, open_.pop(s_), a))
+    for s_, a in open_.items():
+        spells.append((s_, a, ""))
+    rows = []
+    for s_, a, b in sorted(spells, key=lambda x: (x[1], x[0])):
+        si = inc_by.get((s_, a))
+        sr = ren_new.get((s_, a))
+        ei = exc_by.get((s_, b)) if b else None
+        er = ren_old.get((s_, b)) if b else None
+        start_ev = "inclusion" if si else ("symbol_change" if sr is not None else ("coverage_start" if a == start else "UNEXPLAINED"))
+        end_ev = "" if not b else ("exclusion" if ei else ("symbol_change" if er is not None else "UNEXPLAINED"))
+        sess = [d for d in by_sym.get(s_, []) if d >= a and (not b or d < b)]
+        all_sess = sessions[bisect.bisect_left(sessions, a): bisect.bisect_left(sessions, b) if b else len(sessions)]
+        cov = round(len(sess) / len(all_sess), 4) if all_sess else 0.0
+        status = "validated_documented" if start_ev in ("inclusion", "symbol_change") and end_ev in ("", "exclusion", "symbol_change") else \
+                 ("start_before_documented_coverage" if start_ev == "coverage_start" else "unresolved")
+        rows.append({"index": "NIFTY 50", "symbol": s_, "isin": isin_of.get(s_, ""), "effective_start": a, "effective_end_exclusive": b,
+                     "start_event": start_ev, "start_announcement_date": si.announcement_date if si else "", "start_release_pdf": si.release_pdf if si else "",
+                     "start_release_sha256": si.release_sha256 if si else "", "start_revision_pdf": si.revision_pdf if si else "",
+                     "end_event": end_ev, "end_announcement_date": ei.announcement_date if ei else "", "end_release_pdf": ei.release_pdf if ei else "",
+                     "end_release_sha256": ei.release_sha256 if ei else "", "end_revision_pdf": ei.revision_pdf if ei else "",
+                     "renamed_from_or_to": (f"from {sr.old_symbol} ({sr.source})" if sr is not None else "") + (f" to {er.new_symbol} ({er.source})" if er is not None else ""),
+                     "cm_trading_coverage": cov, "validation_status": status,
+                     "available_for_backtest_from": si.announcement_date if si else ("continuation_of_previous_symbol" if sr is not None else "")})
+    mem = pd.DataFrame(rows)
+    # 5. reconciliation and evidence checks
+    inc_to_2021 = int(((rs.action == "include") & (rs.effective_date <= "2021-12-31") & ~rs.note.str.contains("temporary")).sum())
+    unresolved_sym = rs[rs.symbol == ""]
+    no_pdf = rs[rs.release_pdf == ""]
+    no_name = rs[~rs.company_named_in_release_text]
+    low_cov = mem[(mem.cm_trading_coverage < 0.9) & (mem.start_event != "coverage_start")]
+    os.makedirs(f"{OUT}/{MEM}", exist_ok=True)
+    rs.to_csv(f"{OUT}/{MEM}/nifty50_changes_resolved.csv", index=False)
+    mem.to_csv(f"{OUT}/{MEM}/index_membership_nifty50.csv", index=False)
+    pd.DataFrame(log).to_csv(f"{OUT}/{MEM}/nifty50_walkback_log.csv", index=False)
+    pd.DataFrame(errors, columns=["date", "check", "symbol", "release"]).to_csv(f"{OUT}/{MEM}/nifty50_walkback_errors.csv", index=False)
+    shutil_copy("reference_data/nifty50_changes.csv", f"{OUT}/{MEM}/nifty50_changes_curated.csv")
+    sm = {"version": VERSION, "current_list_size": len(now), "coverage_start": start, "documented_changes": len(rs),
+          "releases": int(rs.release.nunique()), "symbols_unresolved": len(unresolved_sym), "release_pdf_missing": len(no_pdf),
+          "company_not_named_in_release_text": len(no_name), "walkback_errors": len(errors), "spells": len(mem),
+          "spells_status": mem.validation_status.value_counts().astype(int).to_dict(), "spells_low_cm_coverage": len(low_cov),
+          "inclusions_1999_to_2021_permanent": inc_to_2021, "nse_25_year_journey_inclusions_1996_to_2021": 101,
+          "extra_security_periods": extra, "renames_applied": int(sum(bool(x["renames"]) for x in log)),
+          "code_sha256": code_sha(), "curated_table_sha256": sha("reference_data/nifty50_changes.csv")}
+    json.dump(sm, open(f"{OUT}/{MEM}/summary.json", "w"), indent=1, default=str)
+    commit(sorted(glob.glob(f"{OUT}/{MEM}/*")), "phase 6C: Nifty 50 historical membership (documented reconstruction)")
+    print(json.dumps({k: v for k, v in sm.items() if not k.endswith("sha256")}, default=str))
+
+
+def shutil_copy(a, b):
+    import shutil
+    shutil.copyfile(a, b)
+
+
 if __name__ == "__main__":
-    {"labels": labels, "completeness": completeness, "symbols": symbols, "factors": factors, "adjusted": adjusted, "validate": validate, "press": press, "manifest": manifest, "register": register, "press_text": press_text, "press_rest": press_rest, "press_scan": press_scan}[sys.argv[1]]()
+    {"labels": labels, "completeness": completeness, "symbols": symbols, "factors": factors, "adjusted": adjusted, "validate": validate, "press": press, "manifest": manifest, "register": register, "press_text": press_text, "press_rest": press_rest, "press_scan": press_scan, "membership": membership}[sys.argv[1]]()
