@@ -1,0 +1,28 @@
+name: Repair phase 6A - implementation (labels, quarantines, validation)
+on:
+  workflow_dispatch:
+    inputs:
+      tasks:
+        description: JSON list of tasks
+        default: '["implement"]'
+permissions:
+  contents: read
+env:
+  HF_TOKEN: ${{ secrets.HF_TOKEN }}
+  HF_REPO: ${{ vars.HF_REPO || 'nirmal4090/nse-daily' }}
+  HF_HUB_DISABLE_PROGRESS_BARS: '1'
+jobs:
+  task:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: true
+      max-parallel: 1
+      matrix:
+        task: ${{ fromJSON(inputs.tasks) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.12'}
+      - run: pip install -r requirements.txt
+      - run: python repair_ref_impl.py ${{ matrix.task }}
