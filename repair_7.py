@@ -1110,5 +1110,20 @@ def determinism7():
     print(json.dumps({"unexplained": len(summ["unexplained"]), "rebuilt_not_published": len(extra)}))
 
 
+def indep7():
+    """Independent validation (Task 4) and VEDL evidence (Task 6). Own readers only; see tools/indep7.py."""
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "tools"))
+    import indep7 as I
+    lock = load_lock()
+    fetch = _fetcher(lock["hf_revision"])
+    I.fetch_out = lambda rel: retry(hf_hub_download, hf_sync.repo_id(), f"{HFOUT}/{rel}", repo_type="dataset", token=hf_sync.api.token, cache_dir="/tmp/r7o")
+    outd = f"{OUT}/independent"
+    res = I.run(fetch, lock["hf_revision"], outd)
+    files = [os.path.join(outd, f) for f in sorted(os.listdir(outd))]
+    _commit(files, f"phase 7 ({RESEARCH_VERSION}): independent validation and VEDL evidence")
+    print(json.dumps({"continuity": {k: v for k, v in res["continuity"].items() if k != "ambiguous_same_id_pairs"}, "lots": {k: v for k, v in res["lots"].items() if k != "by_status_result"},
+                      "lot_results": res["lots"].get("by_status_result"), "pdfs": res["pdfs"], "vedl": {k: v for k, v in res["vedl"].items() if k != "boundary"}}, default=str)[:3000])
+
+
 if __name__ == "__main__":
-    {"open_items": open_items, "pin": pin, "pin_derived": pin_derived, "build": build, "validate7": validate7, "manifest7": manifest7, "determinism7": determinism7}[sys.argv[1]]()
+    {"open_items": open_items, "pin": pin, "pin_derived": pin_derived, "build": build, "validate7": validate7, "manifest7": manifest7, "determinism7": determinism7, "indep7": indep7}[sys.argv[1]]()
