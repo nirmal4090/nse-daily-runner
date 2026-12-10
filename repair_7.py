@@ -5,7 +5,7 @@ Logs print counts only.
   python repair_7.py open_items   research_open_items register: curated items (research/open_items_spec.py) + counts, dates,
                                   symbols and hashes computed from the evidence files; legacy-register and Phase 2 reconciliation
 """
-import csv, hashlib, json, os, re, sys, time
+import csv, hashlib, json, os, re, shutil, sys, time
 from collections import Counter
 import numpy as np
 import pandas as pd
@@ -557,8 +557,16 @@ def validate7():
     mt = rd("membership/index_membership.csv")
     nc = _rcsv(fetch(C.REFERENCE_FILES["nifty50_changes"]))
     inc = nc[nc.information_available_session != ""]
-    late = inc[inc.information_available_session > inc.effective_date]
-    t.add("P1 index changes known no later than effective date", "point_in_time", 0, len(late), late.empty, "nifty50_changes_resolved.csv", "CRITICAL")
+    first_sess = rd("universe/trading_sessions.csv").session.min()
+    pre = inc[inc.effective_date < first_sess]
+    inc_c = inc[inc.effective_date >= first_sess]
+    late = inc_c[inc_c.information_available_session > inc_c.effective_date]
+    t.add("P1 index changes known no later than effective date", "point_in_time", 0, len(late), late.empty,
+          f"nifty50_changes_resolved.csv; {len(inc_c)} changes effective on or after the first CM session {first_sess}", "CRITICAL")
+    pre_ok = bool((pre.information_available_session == first_sess).all()) and bool((pre.available_on_or_before_effective == "False").all())
+    t.add("P1c changes effective before CM coverage are clamped, flagged, and only shape the starting membership", "point_in_time",
+          "availability = first session and flagged False", f"{len(pre)} changes ({pre.effective_date.min() if len(pre) else '-'} to {pre.effective_date.max() if len(pre) else '-'})",
+          pre_ok, "effective before any tradable session in the data, so no backtest can act on them early", "MEDIUM")
     early = inc[inc.information_available_session <= inc.announcement_date]
     t.add("P1b availability is after the announcement day", "point_in_time", 0, len(early), early.empty, "next-session rule", "HIGH")
     dm = pd.read_parquet(out("membership/nifty50_daily_members.parquet"))
