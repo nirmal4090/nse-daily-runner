@@ -164,12 +164,20 @@ def run(fetch, rev, out):
             continue
         snapmeta.append({"kind": kind, "source": src, "snapshot_date": d, "entries": len(m), "sha256": hashlib.sha256(txt.encode("latin-1", "replace")).hexdigest()})
         if kind == "nse_probe":
-            d = None
+            d = probe_date  # HF commit date of the probe file: the fetch happened on or before it
         for (sym, mon), lot in m.items():
             cand = lots[(lots.symbol == sym) & (lots.mon == mon)]
-            if d is not None:
+            if d is not None and not cand.empty:
                 inr = cand[(cand.from_date <= d) & (cand.to_date >= d)]
-                cand = inr if len(inr) else cand
+                if inr.empty:
+                    # the table has the contract but no lot row covering the snapshot date: the snapshot shows the lot on that
+                    # date and a later revision may apply; this is not comparable, so it is not called a match or a discrepancy
+                    comp.append({"snapshot": src, "snapshot_date": d, "symbol": sym, "month": mon, "nse_lot": lot,
+                                 "table_lot": ";".join(sorted({str(int(float(x))) for x in cand.lot_size if x})),
+                                 "table_status": ";".join(sorted(set(cand.verification_status))),
+                                 "result": "unavailable_no_table_row_on_snapshot_date"})
+                    continue
+                cand = inr
             if cand.empty:
                 comp.append({"snapshot": src, "snapshot_date": d, "symbol": sym, "month": mon, "nse_lot": lot, "table_lot": None,
                              "table_status": None, "result": "no_table_row (contract not in data window or not traded)"})
@@ -181,10 +189,12 @@ def run(fetch, rev, out):
     cp = pd.DataFrame(comp)
     cp.to_csv(f"{out}/lot_size_vs_nse_files.csv", index=False, lineterminator="\n")
     pd.DataFrame(snapmeta).to_csv(f"{out}/lot_size_snapshots.csv", index=False, lineterminator="\n")
-    cmp_ = cp[cp.result != "no_table_row (contract not in data window or not traded)"] if len(cp) else cp
+    cmp_ = cp[cp.result.isin(["match", "discrepancy"])] if len(cp) else cp
     res["lots"] = {"wayback": wb_status, "snapshots_used": int(sum(1 for s_ in snapmeta if s_["entries"] > 0)),
                    "comparisons": len(cmp_), "by_status_result": {f"{a}|{b}": int(n) for (a, b), n in cmp_.groupby(["table_status", "result"]).size().items()} if len(cmp_) else {},
                    "no_table_row": int((cp.result.str.startswith("no_table_row")).sum()) if len(cp) else 0,
+                   "not_comparable_no_row_on_snapshot_date": int((cp.result == "unavailable_no_table_row_on_snapshot_date").sum()) if len(cp) else 0,
+                   "probe_date_used": probe_date,
                    "table_rows_total": len(lots), "table_rows_by_status": {k: int(v) for k, v in lots.verification_status.value_counts().items()},
                    "table_contracts_compared": int(cmp_[["symbol", "month"]].drop_duplicates().shape[0]) if len(cmp_) else 0}
 
@@ -261,3 +271,4 @@ def run(fetch, rev, out):
 
 
 fetch_out = None
+probe_date = None

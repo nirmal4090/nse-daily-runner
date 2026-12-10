@@ -1127,6 +1127,8 @@ def indep7():
     lock = load_lock()
     fetch = _fetcher(lock["hf_revision"])
     I.fetch_out = lambda rel: retry(hf_hub_download, hf_sync.repo_id(), f"{HFOUT}/{rel}", repo_type="dataset", token=hf_sync.api.token, cache_dir="/tmp/r7o")
+    pi = hf_sync.api.get_paths_info(hf_sync.repo_id(), ["repair/06b_audit/probe/nse_fo_mktlots.csv"], repo_type="dataset", expand=True, revision=lock["hf_revision"])
+    I.probe_date = pi[0].last_commit.date.strftime("%Y-%m-%d") if pi and pi[0].last_commit else None
     outd = f"{OUT}/independent"
     res = I.run(fetch, lock["hf_revision"], outd)
     files = [os.path.join(outd, f) for f in sorted(os.listdir(outd))]
