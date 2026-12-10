@@ -1072,8 +1072,9 @@ def determinism7():
         wt, scratch = f"/tmp/wt_{task}", f"/tmp/det_{task}"
         subprocess.run(["git", "worktree", "add", "--detach", wt, c], check=True, capture_output=True)
         t0 = time.time()
+        # GITHUB_SHA is set to the commit being re-run: otherwise the dry run would record this job's commit as runner_commit
         pr = subprocess.run([sys.executable, os.path.abspath("tools/dryrun_task.py"), wt, task, scratch, lock["hf_revision"]],
-                            capture_output=True, text=True)
+                            capture_output=True, text=True, env={**os.environ, "GITHUB_SHA": c})
         runs.append({"task": task, "runner_commit": c, "exit_code": pr.returncode, "seconds": round(time.time() - t0),
                      "stderr_tail": pr.stderr[-600:] if pr.returncode else ""})
         print(json.dumps({"task": task, "commit": c[:7], "exit": pr.returncode, "seconds": round(time.time() - t0)}))
@@ -1088,6 +1089,8 @@ def determinism7():
             continue
         task, newp = produced[rel]
         r = D.compare(rel, dl(p_), newp)
+        if rel == "manifests/build_manifest.csv" and not r["byte_identical"]:
+            r.update(D.build_manifest_rows(dl(p_), newp, {q[len(base) + 1:]: D.sha(dl(q)) for q in pub}))
         r["task"], r["runner_commit"] = task, rec[task]
         rows.append(r)
     extra = sorted(set(produced) - {p_[len(base) + 1:] for p_ in pub})

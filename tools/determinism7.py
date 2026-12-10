@@ -104,3 +104,23 @@ def compare(rel, pub, new):
     else:
         r["differing_fields"], r["cause"] = "", "none"
     return r
+
+
+def build_manifest_rows(pub, new, actual):
+    """Row-level check of the 7-1 build manifest: for each path whose hash differs, compare both recorded hashes with the
+    sha256 of the file as published now. A published row that does not match the published file is a genuine defect of
+    the 7-1 manifest, not a rebuild difference."""
+    A = pd.read_csv(pub, dtype=str, keep_default_na=False).set_index("path")
+    B = pd.read_csv(new, dtype=str, keep_default_na=False).set_index("path")
+    out, why = [], set()
+    for p in sorted(set(A.index) | set(B.index)):
+        a = A.sha256.get(p); b = B.sha256.get(p); f = actual.get(p.split("research/7-1/", 1)[-1])
+        if a == b:
+            continue
+        out.append(f"{p}: published={str(a)[:12]} rebuilt={str(b)[:12]} file_now={str(f)[:12]}")
+        if a != f and b == f:
+            why.add("genuine difference: the published 7-1 build manifest records a hash that does not match the published file "
+                    "(it hashed the version on HF before the same commit replaced it); the rebuild records the published file's hash")
+        else:
+            why.add("UNEXPLAINED")
+    return {"differing_rows": " | ".join(out)[:2000], "cause": ";".join(sorted(why)) or "UNEXPLAINED", "logical_equal": False}
