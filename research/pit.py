@@ -208,13 +208,21 @@ def factor_product(factors, sym_dates):
         for s in r.apply_symbols.split("|"):
             ev.setdefault(s, []).append((r.ex_session, float(r.factor)))
     out = np.ones(len(sym_dates))
-    sy, dt = sym_dates.symbol.values, sym_dates.date.values
-    for s, lst in ev.items():
-        m = sy == s
-        if not m.any():
+    sy, dt = sym_dates.symbol.values.astype(str), sym_dates.date.values.astype(str)
+    order = np.argsort(sy, kind="stable")
+    ss = sy[order]
+    uniq, starts = np.unique(ss, return_index=True)
+    ends = np.append(starts[1:], len(ss))
+    for s, a, b in zip(uniq, starts, ends):
+        lst = ev.get(s)
+        if not lst:
             continue
+        idx = order[a:b]
+        d = dt[idx]
+        f = np.ones(len(idx))
         for xs, fv in lst:
-            out[m & (dt < xs)] *= fv
+            f[d < xs] *= fv
+        out[idx] = f
     return out
 
 
