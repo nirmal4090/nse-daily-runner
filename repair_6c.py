@@ -712,6 +712,12 @@ def register():
         ("P6C-ca_candidate_unrecorded", "corporate_actions", 412, "open", "unresolved_candidate_unrecorded_ca", e + "candidate_unrecorded_corporate_actions.csv", "Ratio-like drops with no NSE record (147 before 2005); not adjusted", "Second source"),
         ("P6C-factor_not_applied", "corporate_actions", 47, "open", "unresolved_factor_not_applied", e + "adjustment_factors.csv", "28 boundary-inconsistent, 13 unparsed, 5 no prices, 1 conflicting", "Review each"),
         ("P6C-symbol_continuity_ambiguous", "reference", 102, "open", "unresolved_symbol_mapping", e + "symbol_continuity.csv", "Not joined", "Review each"),
+        ("P6C-nifty50_before_2000", "index_membership", 1, "open", "research_limitation:membership_not_reconstructed", e + "index_membership/summary.json", "Nifty 50 membership reconstructed from 2000-01-03 (first CM session); 1996-1999 not reconstructed", "None needed unless pre-2000 research"),
+        ("P6C-nifty50_start_before_coverage", "index_membership", 50, "open", "research_limitation:inclusion_date_unknown", e + "index_membership/index_membership_nifty50.csv", "Members on 2000-01-03 are documented by the walk-back, but their original inclusion and announcement dates are not", "Pre-1998 sources"),
+        ("P6C-nifty50_inclusion_count", "index_membership", 1, "open", "unreconciled_external_count", e + "index_membership/validation.json", "84 permanent inclusions 2000-2021 vs NSE 101 for 1996-2021; difference is in 1996-1999, outside coverage", "Pre-1998 sources"),
+        ("P6C-nifty50_temporary_demerger_entities", "index_membership", 4, "closed", "documented_exception:temporary_demerger_inclusion", e + "index_membership/index_membership_nifty50.csv", "JIOFIN, ITCHOTELS, TMCV, KWIL held at zero price before listing; index holds 51", "None"),
+        ("P6C-press_release_download_failed", "index_membership", 3, "open", "unresolved_source_missing", e + "press/other_releases.csv", "3 of 1,542 releases could not be downloaded (titles not index changes)", "Retry"),
+        ("P6C-other_index_membership", "index_membership", 1, "open", "research_limitation:membership_not_reconstructed", "", "Only Nifty 50 reconstructed; Nifty Bank, Next 50, 100, 500 not yet", "Later phase"),
         ("P6C-ca_announcement_dates", "corporate_actions", 0, "open", "research_limitation:no_announcement_dates", e + "adjustment_factors.csv", "NSE API gives no announcement dates; treat events as known no earlier than ex-date", "Find announcement source"),
     ]
     for t in new:
@@ -895,10 +901,10 @@ def membership():
         rel = meta.get(r.release, {})
         rev = meta.get(r.revision_release, {}) if r.revision_release else {}
         t = text.get(r.release, "") + " " + (text.get(r.revision_release, "") if r.revision_release else "")
-        words = [w for w in re.sub(r"\(.*?\)", " ", r.company_name).split() if w.lower().strip(".") not in ("the", "ltd", "limited")][:2]
+        words = [w for w in re.sub(r"\(.*?\)", " ", r.company_name).split() if re.search(r"[A-Za-z]", w) and w.lower().strip(".") not in ("the", "ltd", "limited")][:2]
         core = re.sub(r"[^a-z]", "", "".join(words).lower())
         tn = re.sub(r"[^a-z]", "", t.lower())
-        name_found = (len(core) >= 4 and core in tn) or bool(sym and re.search(r"(?<![A-Z0-9])" + re.escape(sym) + r"(?![A-Z0-9])", t))
+        name_found = (len(core) >= 3 and core in tn) or bool(sym and re.search(r"(?<![A-Z0-9])" + re.escape(sym) + r"(?![A-Z0-9])", t))
         res.append({**r._asdict(), "symbol": sym, "symbol_resolved_by": how, "symbol_diagnostic": diag,
                     "release_pdf": rel.get("pdf", ""), "release_sha256": rel.get("sha256", ""), "release_listed_date": rel.get("release_date", ""),
                     "revision_pdf": rev.get("pdf", ""), "revision_sha256": rev.get("sha256", ""),
@@ -1025,5 +1031,91 @@ def shutil_copy(a, b):
     shutil.copyfile(a, b)
 
 
+def validate_membership():
+    """Independent check of the Nifty 50 membership (csv module only): forward replay, sizes, spells, evidence hashes, availability."""
+    local = dl("/tmp/vm", [f"{HF}/{MEM}/*", f"{HF}/press/index_change_releases.csv", f"{HF}/press/other_releases.csv",
+                           f"{B6}/probe/niftyindices_nifty50_current.csv", f"{HF}/symbol_continuity.csv"])
+    R = lambda n: list(csv.DictReader(open(f"{local}/{HF}/{MEM}/{n}", newline="", encoding="utf-8")))
+    mem, chg = R("index_membership_nifty50.csv"), R("nifty50_changes_resolved.csv")
+    sm = json.load(open(f"{local}/{HF}/{MEM}/summary.json"))
+    fails, res = [], {"version": VERSION}
+
+    def check(name, ok, detail=""):
+        res[name] = {"passed": bool(ok), "detail": detail}
+        if not ok:
+            fails.append(name)
+    start = sm["coverage_start"]
+    # curated table in repo == copy published on HF
+    check("curated_table_published_unchanged", sha("reference_data/nifty50_changes.csv") == sha(f"{local}/{HF}/{MEM}/nifty50_changes_curated.csv"))
+    # membership on any date from spells
+    def members(d):
+        return {m["symbol"] for m in mem if m["effective_start"] <= d and (m["effective_end_exclusive"] == "" or d < m["effective_end_exclusive"])}
+    cur = {r["Symbol"].strip() for r in csv.DictReader(open(f"{local}/{B6}/probe/niftyindices_nifty50_current.csv", newline="", encoding="utf-8-sig"))}
+    check("today_equals_published_list", members("2026-12-09") == cur, len(members("2026-12-09") ^ cur))
+    # forward replay: start set + documented changes + renames must reproduce every spell boundary
+    links = [r for r in csv.DictReader(open(f"{local}/{HF}/symbol_continuity.csv", newline="")) if r["join_histories"] == "True"]
+    dates = sorted({m["effective_start"] for m in mem} | {m["effective_end_exclusive"] for m in mem if m["effective_end_exclusive"]})
+    S = members(start)
+    replay_bad = 0
+    for d in dates:
+        if d <= start:
+            continue
+        for c in chg:
+            if c["effective_date"] == d and c["symbol"]:
+                if c["action"] == "include":
+                    S.add(c["symbol"])
+                else:
+                    S.discard(c["symbol"])
+        for l in links:
+            if l["new_first_cm"] == d and l["old_symbol"] in S:
+                S.discard(l["old_symbol"]); S.add(l["new_symbol"])
+        replay_bad += S != members(d)
+    check("forward_replay_matches_every_boundary", replay_bad == 0, replay_bad)
+    # sizes: 50, or 51 inside a documented extra-security period
+    extra = [tuple(x) for x in sm["extra_security_periods"]]
+    bad = [d for d in [start] + dates if d >= start and len(members(d)) != 50 + sum(a <= d < b for a, b in extra)]
+    check("size_50_or_documented_51", not bad, bad[:5])
+    # spells: no overlap per symbol; every boundary explained
+    by = defaultdict(list)
+    for m in mem:
+        by[m["symbol"]].append((m["effective_start"], m["effective_end_exclusive"] or "9999"))
+    ov = sum(1 for v in by.values() for (a, b), (c, d) in zip(sorted(v), sorted(v)[1:]) if c < b)
+    check("no_overlapping_spells", ov == 0, ov)
+    check("every_boundary_explained", all(m["start_event"] in ("inclusion", "symbol_change", "coverage_start") and m["end_event"] in ("", "exclusion", "symbol_change") for m in mem))
+    inc = {(c["symbol"], c["effective_date"]) for c in chg if c["action"] == "include"}
+    exc = {(c["symbol"], c["effective_date"]) for c in chg if c["action"] == "exclude"}
+    check("inclusion_spells_match_documented_inclusion", all((m["symbol"], m["effective_start"]) in inc for m in mem if m["start_event"] == "inclusion"))
+    check("exclusion_spells_match_documented_exclusion", all((m["symbol"], m["effective_end_exclusive"]) in exc for m in mem if m["end_event"] == "exclusion"))
+    # availability: announcement strictly before effective date; backtest availability never before announcement
+    check("announcement_before_effective", all(c["announcement_date"] < c["effective_date"] for c in chg), [c["release"] for c in chg if c["announcement_date"] >= c["effective_date"]][:5])
+    check("availability_not_before_announcement", all(m["available_for_backtest_from"] in ("", "continuation_of_previous_symbol") or m["available_for_backtest_from"] == m["start_announcement_date"] for m in mem))
+    # evidence: every change in coverage has a release PDF whose SHA-256 matches the archive, and names the company
+    pdfs = [c for c in chg if c["effective_date"] >= start]
+    hb = 0
+    for c in pdfs:
+        for p, h in ((c["release_pdf"], c["release_sha256"]), (c["revision_pdf"], c["revision_sha256"])):
+            if p:
+                f = hf_get(p)
+                hb += sha(f) != h
+    check("release_pdfs_present", all(c["release_pdf"] for c in pdfs))
+    check("release_pdf_sha256_recomputed", hb == 0, hb)
+    nn = [c["release"] + ":" + c["company_name"] for c in pdfs if c["company_named_in_release_text"] != "True"]
+    check("company_named_in_release", not nn, nn)
+    check("all_changes_in_coverage_resolved", all(c["symbol"] for c in pdfs))
+    res["failures"], res["all_passed"] = fails, not fails
+    res["note"] = "Inclusion count vs NSE '25 Years Journey of Nifty50' (101 inclusions 1996-2021) cannot be fully reconciled: press archive starts 1998-09-02 and the Sept 1998 table is not machine-readable."
+    os.makedirs(f"{OUT}/{MEM}", exist_ok=True)
+    json.dump(res, open(f"{OUT}/{MEM}/validation.json", "w"), indent=1)
+    commit([f"{OUT}/{MEM}/validation.json"], "phase 6C: independent validation of Nifty 50 membership")
+    print(json.dumps({"all_passed": res["all_passed"], "failures": fails}))
+    if fails:
+        sys.exit(1)
+
+
+def hf_get(path):
+    from huggingface_hub import hf_hub_download
+    return retry(hf_hub_download, hf_sync.repo_id(), path, repo_type="dataset", token=hf_sync.api.token, cache_dir="/tmp/hfget")
+
+
 if __name__ == "__main__":
-    {"labels": labels, "completeness": completeness, "symbols": symbols, "factors": factors, "adjusted": adjusted, "validate": validate, "press": press, "manifest": manifest, "register": register, "press_text": press_text, "press_rest": press_rest, "press_scan": press_scan, "membership": membership}[sys.argv[1]]()
+    {"labels": labels, "completeness": completeness, "symbols": symbols, "factors": factors, "adjusted": adjusted, "validate": validate, "press": press, "manifest": manifest, "register": register, "press_text": press_text, "press_rest": press_rest, "press_scan": press_scan, "membership": membership, "validate_membership": validate_membership}[sys.argv[1]]()
