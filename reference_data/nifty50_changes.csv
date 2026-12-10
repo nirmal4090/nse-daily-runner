@@ -69,8 +69,8 @@ ind_prs30102007,,2007-10-30,2007-12-12,exclude,Mahanagar Telephone Nigam Ltd.,MT
 ind_prs30102007,,2007-10-30,2007-12-12,exclude,Hindustan Petroleum Corporation Ltd.,HINDPETRO,
 ind_prs30102007,,2007-10-30,2007-12-12,include,Idea Cellular Ltd.,IDEA,
 ind_prs30102007,,2007-10-30,2007-12-12,include,Cairn India Ltd.,CAIRN,
-ind_prs31012008,,2008-01-31,2008-03-14,exclude,GlaxoSmithKline Pharmaceuticals Ltd.,GLAXO,
-ind_prs31012008,,2008-01-31,2008-03-14,include,DLF Ltd.,DLF,
+ind_prs31012008_2,,2008-01-31,2008-03-14,exclude,GlaxoSmithKline Pharmaceuticals Ltd.,GLAXO,
+ind_prs31012008_2,,2008-01-31,2008-03-14,include,DLF Ltd.,DLF,
 ind_prs26022008,,2008-02-26,2008-03-14,exclude,Bajaj Auto Ltd.,BAJAJAUTO|BAJAJHLDNG,demerger; old company later renamed Bajaj Holdings
 ind_prs26022008,,2008-02-26,2008-03-14,include,Power Grid Corporation of India Ltd.,POWERGRID,
 ind_prs29072008,,2008-07-29,2008-09-10,exclude,Dr. Reddy's Laboratories Ltd.,DRREDDY,
@@ -191,3 +191,9 @@ ind_prs10082026,,2026-08-10,2026-09-30,exclude,Wipro Ltd.,WIPRO,
 ind_prs10082026,,2026-08-10,2026-09-30,include,BSE Ltd.,BSE,
 ind_prs17072023,,2023-07-17,2023-07-20,include,Jio Financial Services Ltd. (spun-off entity),JIOFIN,temporary demerger inclusion; index holds 51 until exclusion
 ind_prs05092023,,2023-09-05,2023-09-07,exclude,Jio Financial Services Ltd. (spun-off entity),JIOFIN,end of temporary demerger inclusion
+ind_prs30122024,,2024-12-30,2025-01-06,include,ITC Hotels Ltd. (demerged entity; dummy symbol DUMMYITC),ITCHOTELS,temporary demerger inclusion at zero price under dummy symbol DUMMYITC; index holds 51 until exclusion
+ind_prs06022025_1,,2025-02-06,2025-02-10,exclude,ITC Hotels Ltd.,ITCHOTELS,end of temporary demerger inclusion
+ind_prs07102025,,2025-10-07,2025-10-14,include,TML Commercial Vehicles Ltd. (demerged entity; dummy symbol DUMMYTATAM),TMCV,temporary demerger inclusion at zero price under dummy symbol DUMMYTATAM; index holds 51 until exclusion
+ind_prs13112025,,2025-11-13,2025-11-17,exclude,TML Commercial Vehicles Ltd.,TMCV,end of temporary demerger inclusion
+ind_prs28112025,,2025-11-28,2025-12-05,include,Kwality Wall's (India) Ltd. (demerged entity; dummy symbol DUMMYHDLVR),KWIL,temporary demerger inclusion at zero price under dummy symbol DUMMYHDLVR; index holds 51 until exclusion
+ind_prs20022026_1,,2026-02-20,2026-02-24,exclude,Kwality Wall's (India) Ltd.,KWIL,end of temporary demerger inclusion

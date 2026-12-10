@@ -852,7 +852,9 @@ def _release_meta(local):
 def membership():
     """Nifty 50 historical membership: walk back from today's published list through documented changes (reference_data/nifty50_changes.csv)."""
     import bisect
-    local = dl("/tmp/mb", [f"{HF}/press/index_change_releases.csv", f"{HF}/press/other_releases.csv", f"{HF}/press/layout/*", f"{HF}/press/layout_other/*",
+    cited = sorted(set(pd.read_csv("reference_data/nifty50_changes.csv", dtype=str, keep_default_na=False)[["release", "revision_release"]].values.ravel()) - {""})
+    texts = [f"{HF}/press/{d}/{k}{x}" for k in cited for d in ("layout", "layout_other") for x in (".txt", ".ocr.txt")]
+    local = dl("/tmp/mb", [f"{HF}/press/index_change_releases.csv", f"{HF}/press/other_releases.csv", *texts,
                            f"{B6}/probe/niftyindices_nifty50_current.csv", f"{HF}/symbol_continuity.csv", "cm_unified/cm_*.parquet"])
     meta, text = _release_meta(local)
     ch = pd.read_csv("reference_data/nifty50_changes.csv", dtype=str, keep_default_na=False)
@@ -864,7 +866,7 @@ def membership():
     cm = cm[cm.series.isin(["EQ", "BE", "BZ"])]
     sessions = sorted(cm.date.unique())
     by_sym = {s: sorted(g.date.unique()) for s, g in cm.groupby("symbol")}
-    isin_of = cm[cm.isin.astype(str).str.len() == 12].groupby("symbol").isin.agg(lambda x: x.value_counts().index[0]).to_dict()
+    isin_of = cm[cm["isin"].astype(str).str.len() == 12].groupby("symbol")["isin"].agg(lambda x: x.value_counts().index[0]).to_dict()
 
     def traded(sym, a, b):
         d = by_sym.get(sym, [])
