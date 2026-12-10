@@ -452,6 +452,11 @@ def factors():
                 rec.update(pre_session=dts[i - 1], pre_close=pc_, ex_session=dts[i], ex_close=xc, residual_move_after_factor=round(math.exp(resid) - 1, 4))
         ev.append(rec)
     fe = pd.DataFrame(ev)
+    # reviewer holds: events not to apply until re-reviewed (decision 2026-12-10)
+    HOLD = {("VEDL", "2008-08-08"): "held_pending_review:reviewer_decision_2026-12-10_keep_unapplied (prices exist under predecessor SESAGOA)"}
+    for (hs, hd), why in HOLD.items():
+        m_ = (fe.symbol == hs) & (fe.ex_date == hd)
+        fe.loc[m_, "status"] = "not_applied:" + why
     # the same event recorded under two symbols of one company must be applied once
     fe["company_key"] = [i if i else a for i, a in zip(fe["isin"], fe.apply_symbols)]
     app = fe.status.str.startswith("applied")
@@ -587,11 +592,9 @@ def validate():
         mm = re.search(r"split|sub-?division|consolidat", t)
         if mm:
             tail = t[mm.start():]
-            nums = re.findall(r"(?:rs|re)\.?\s*([0-9]+(?:\.[0-9]+)?)", tail)
-            if len(nums) < 2:
-                nums = re.findall(r"([0-9]+(?:\.[0-9]+)?)", tail)
-            if len(nums) >= 2:
-                k["fv"] = float(nums[1]) / float(nums[0])
+            pair = re.search(r"([0-9]+(?:\.[0-9]+)?)\s*/?-?\s*(?:per\s*share\s*)?to\s*(?:rs|re)?\.?\s*([0-9]+(?:\.[0-9]+)?)", tail)
+            if pair:
+                k["fv"] = float(pair.group(2)) / float(pair.group(1))
         return k
     mism, mism_detail, mism_flags = 0, [], Counter()
     for r in fe:
@@ -1413,7 +1416,9 @@ def factor_diff():
             return "changed"
         return ""
     m["change"] = m.apply(chg, axis=1)
-    D = m[m.change != ""][k + ["change", "nse_subject_old", "nse_subject_new", "factor_old", "factor_new", "status_old", "status_new",
+    m["cause"] = ["" if c == "" else ("new_cm_data_since_6C-1 (ex-date prices now available)" if c == "added" and so == "not_applied:no_cm_prices_around_ex_date"
+                  else "parser_v2") for c, so in zip(m.change, m.status_old)]
+    D = m[m.change != ""][k + ["change", "cause", "nse_subject_old", "nse_subject_new", "factor_old", "factor_new", "status_old", "status_new",
                                "apply_symbols_new", "ex_session_new", "residual_move_after_factor_new"]].copy()
     # verify each added/changed event's NSE text verbatim in the original NSE API year files
     raw = set()
@@ -1455,7 +1460,7 @@ def factor_diff():
     summ = {
         "ca_records_processed": len(cls), "classification_changed": int((cls.changed == "True").sum()),
         "applied_before": int((old.applied == "True").sum()), "applied_after": int(len(ap)),
-        "added": int((D.change == "added").sum()), "removed": int((D.change == "removed").sum()), "changed": int((D.change == "changed").sum()),
+        "added": int((D.change == "added").sum()), "added_by_cause": D[D.change == "added"].cause.value_counts().astype(int).to_dict(), "removed": int((D.change == "removed").sum()), "changed": int((D.change == "changed").sum()),
         "removed_list": [f"{a} {b}" for a, b in D[D.change == "removed"][k].itertuples(index=False)],
         "changed_list": [f"{a} {b}" for a, b in D[D.change == "changed"][k].itertuples(index=False)],
         "added_text_verified_verbatim": int((D.nse_text_verbatim_in_original_api_files == True).sum()),
