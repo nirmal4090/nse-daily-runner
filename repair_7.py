@@ -92,7 +92,11 @@ def build_item(it, now):
             problems.append(f"{s['file']}: {type(e).__name__} {e}")
             continue
         cc = s.get("count_col")
-        count += int(pd.to_numeric(sub[cc], errors="coerce").fillna(0).sum()) if cc else len(sub)
+        if cc:
+            cols = cc if isinstance(cc, list) else [cc]
+            count += int(sum(pd.to_numeric(sub[c], errors="coerce").fillna(0).sum() for c in cols))
+        else:
+            count += len(sub)
         if s.get("date") in sub.columns:
             dates += [d for d in (norm_date(v) for v in sub[s["date"]]) if d]
         if s.get("symbol") in sub.columns:
@@ -111,7 +115,7 @@ def build_item(it, now):
         if it.get("sel"):
             row["count_basis"] += f"; selector count {count}"
     elif it.get("sel") and not problems:
-        row["affected_record_count"], row["count_basis"] = count, "computed from source_file_references"
+        row["affected_record_count"], row["count_basis"] = count, "computed from source_file_references" + (f" (unit: {it['count_unit']})" if it.get("count_unit") else "")
     exp = it.get("expect")
     if problems:
         row["count_check"] = "ERROR: " + " | ".join(problems)
@@ -124,6 +128,15 @@ def build_item(it, now):
     row["source_file_references"] = ";".join(refs) or None
     row["source_hashes"] = ";".join(hashes) or None
     return row
+
+
+def write_register(rows, path):
+    """Deterministic CSV: fixed column order, integers without decimals, empty string for unknown (never a filled value)."""
+    with open(path, "w", newline="") as fh:
+        w = csv.DictWriter(fh, fieldnames=FIELDS, lineterminator="\n")
+        w.writeheader()
+        for r in rows:
+            w.writerow({k: ("" if r.get(k) is None else str(r[k])) for k in FIELDS})
 
 
 def open_items():
@@ -156,7 +169,7 @@ def open_items():
                        "severities": ";".join(sorted(set(g.severity))), "mapped_to": ";".join(m), "mapped": bool(m)})
 
     os.makedirs(f"{OUT}/open_items", exist_ok=True)
-    pd.DataFrame(rows, columns=FIELDS).to_csv(f"{OUT}/open_items/research_open_items.csv", index=False)
+    write_register(rows, f"{OUT}/open_items/research_open_items.csv")
     pd.DataFrame(leg).to_csv(f"{OUT}/open_items/reconciliation_legacy_register.csv", index=False)
     pd.DataFrame(p2rows).to_csv(f"{OUT}/open_items/reconciliation_phase2_checks.csv", index=False)
     df = pd.DataFrame(rows)
