@@ -446,7 +446,7 @@ def adjusted():
         for sy in r.apply_symbols.split("|"):
             ev[sy].append((r.ex_session, float(r.factor)))
     os.makedirs(f"{OUT}/cm_adjusted", exist_ok=True)
-    files, tot = [], Counter()
+    files, tot, built = [], Counter(), {}
     for f in sorted(glob.glob(f"{local}/cm_unified/cm_*.parquet")):
         y = re.search(r"cm_(\d{4})", f).group(1)
         df = pd.read_parquet(f)
@@ -467,7 +467,9 @@ def adjusted():
         files.append(p)
         tot["rows"] += len(df)
         tot["rows_adjusted"] += int((fac != 1.0).sum())
-    s = {"rows": tot["rows"], "rows_with_factor_not_1": tot["rows_adjusted"], "events_applied": len(fe), "symbols": len(ev),
+        built[y] = {"cm_unified_sha256": sha(f), "rows": len(df), "last_date": str(d.max())}
+    s = {"built_from_cm_unified": built, "staleness_rule": "valid only while each cm_unified year file still has the SHA-256 recorded here; "
+         "cm_unified is extended daily, so a loader must rebuild or refuse when a hash differs", "rows": tot["rows"], "rows_with_factor_not_1": tot["rows_adjusted"], "events_applied": len(fe), "symbols": len(ev),
          "description": "Adjusted for verified, recorded NSE splits, bonuses and consolidations only (Stage 1). Coverage before 2005 is incomplete. Not fully adjusted.",
          "code_sha256": code_sha(), "factors_sha256": sha(f"{local}/{HF}/adjustment_factors.csv"), "version": VERSION}
     json.dump(s, open(f"{OUT}/cm_adjusted/summary.json", "w"), indent=1)
