@@ -477,7 +477,7 @@ class T:
         except exc as e:
             self.add(name, cat, f"raises {exc.__name__}", type(e).__name__, True, evidence, severity)
         except Exception as e:
-            self.add(name, cat, f"raises {exc.__name__}", f"{type(e).__name__}", False, evidence, severity)
+            self.add(name, cat, f"raises {exc.__name__}", f"{type(e).__name__}: {str(e)[:160]}", False, evidence, severity)
 
 
 def validate7():
@@ -508,7 +508,7 @@ def validate7():
         src = fetch(path)
         if path == "cm_unified/cm_2010.parquet":
             dst = f"{tmp}/cm_2010.parquet"
-            shutil.copy(src, dst)
+            shutil.copyfile(src, dst)  # copyfile: do not inherit the cache blob's read-only mode
             with open(dst, "r+b") as fh:
                 fh.seek(100)
                 b_ = fh.read(1)
@@ -517,6 +517,12 @@ def validate7():
             return dst
         return src
     ack = [L.Override("restriction:OI-CA-001", "validation", "phase7-validate")]
+    try:
+        _ok = L.ResearchLoader(lock, fetch).cm("2010-01-04", "2010-01-08")
+        t.add("L0 untampered locked window loads", "loader", "rows > 0, dates inside window", len(_ok),
+              len(_ok) > 0 and _ok.date.min() >= "2010-01-04" and _ok.date.max() <= "2010-01-08", "cm 2010-01-04..08 through the loader", "CRITICAL")
+    except Exception as e:
+        t.add("L0 untampered locked window loads", "loader", "rows > 0", f"{type(e).__name__}: {str(e)[:160]}", False, "cm 2010-01-04..08 through the loader", "CRITICAL")
     t.expect_raise("L3 one flipped byte is refused", "loader", L.HashMismatch, lambda: L.ResearchLoader(lock, tamper_fetch).cm("2010-01-01", "2010-01-10"), "copy of cm_2010.parquet with 1 bit changed")
     t.expect_raise("L4 L1 file refused for research", "loader", L.RefusedPath, lambda: L.ResearchLoader(lock, fetch).read_path("fo_unified/fo_2020.parquet"), "fo_unified contains quarantined rows")
     t.expect_raise("L5 request after cutoff refused", "loader", L.AfterCutoff, lambda: L.ResearchLoader(lock, fetch).cm("2026-01-01", "2026-12-31"), f"cutoff {cutoff}")
