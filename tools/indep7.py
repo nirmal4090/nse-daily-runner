@@ -222,21 +222,41 @@ def run(fetch, rev, out):
         norm = re.sub(r"\s+", " ", txt).lower()
         ann = rows_[0]["announcement_date"]
         nxt = next((s_ for s_ in sessions if s_ > ann), None)
+        tdates = text_dates(txt)
+        rev_info = {}
         for x in rows_:
+            if x.get("revision_pdf") and x["revision_pdf"] not in rev_info:
+                rlp = fetch(x["revision_pdf"])
+                rtxt = subprocess.run(["pdftotext", "-layout", rlp, "-"], capture_output=True, text=True).stdout
+                rev_info[x["revision_pdf"]] = {"sha": sha(rlp), "dates": text_dates(rtxt), "recorded": x["revision_sha256"]}
+                with open(f"{out}/pdf_text_{x['revision_release']}.txt", "w") as fh:
+                    fh.write(rtxt[:6000])
+        for x in rows_:
+            ri = rev_info.get(x.get("revision_pdf") or "", {})
+            eff_in_rel = x["effective_date"] in tdates
+            eff_in_rev = x["effective_date"] in ri.get("dates", set())
             name = re.sub(r"\b(ltd|limited|the|co|company|india|corporation|corp|of|and|&)\b\.?", " ", x["company_name"].lower())
             toks = [t_ for t_ in re.findall(r"[a-z0-9]+", name) if len(t_) > 2][:2]
             pdfrows.append({"release": rr, "pdf": pth, "sha256_recorded": x["release_sha256"], "sha256_recomputed": h, "sha_match": h == x["release_sha256"],
                             "announcement_date": ann, "effective_date": x["effective_date"], "action": x["action"], "company_name": x["company_name"],
                             "symbol": x["symbol"], "name_tokens_found_in_pdf": all(t_ in norm for t_ in toks) if toks else None,
                             "information_available_session": x["information_available_session"], "next_session_recomputed": nxt,
-                            "next_session_rule_ok": (x["information_available_session"] == nxt) or (x["information_available_session"] == sessions[0] and ann < sessions[0])})
+                            "next_session_rule_ok": (x["information_available_session"] == nxt) or (x["information_available_session"] == sessions[0] and ann < sessions[0]),
+                            "announcement_date_in_text": ann in tdates, "release_text_dates": ";".join(sorted(tdates)),
+                            "revision_release": x.get("revision_release") or None,
+                            "revision_sha_match": (ri.get("sha") == ri.get("recorded")) if ri else None,
+                            "revision_text_dates": ";".join(sorted(ri.get("dates", set()))) if ri else None,
+                            "effective_date_check": ("in_release_text" if eff_in_rel else "in_revision_text" if eff_in_rev
+                                                     else "NOT_FOUND_IN_TEXT")})
         with open(f"{out}/pdf_text_{rr}.txt", "w") as fh:
             fh.write(txt[:6000])
     pr = pd.DataFrame(pdfrows)
     pr.to_csv(f"{out}/nifty50_pdf_sample.csv", index=False, lineterminator="\n")
     res["pdfs"] = {"releases_with_pdf": len(rel), "sampled_releases": len(sample), "sampled_changes": len(pr),
                    "sha_match": int(pr.sha_match.sum()), "names_found": int(pr.name_tokens_found_in_pdf.fillna(False).sum()),
-                   "next_session_rule_ok": int(pr.next_session_rule_ok.sum())}
+                   "next_session_rule_ok": int(pr.next_session_rule_ok.sum()),
+                   "effective_date_check": {k: int(v) for k, v in pr.effective_date_check.value_counts().items()},
+                   "announcement_date_in_text": int(pr.announcement_date_in_text.sum())}
 
     # ================= Task 6 VEDL 2008 evidence
     fac = [r for r in rcsv("repair/06c/adjustment_factors.csv") if r["symbol"] == "VEDL" and r["ex_date"] == "2008-08-08"]
@@ -269,6 +289,22 @@ def run(fetch, rev, out):
     json.dump(res, open(f"{out}/independent_summary.json", "w"), indent=1, default=str)
     return res
 
+
+
+MONTHS = {m: i for i, m in enumerate(["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"], 1)}
+
+
+def text_dates(txt):
+    """All calendar dates written as 'Month D, YYYY' / 'Mon D, YYYY' / 'D Month YYYY' in a text, as ISO strings."""
+    t = re.sub(r"\s+", " ", txt)
+    out = set()
+    for m, d, y in re.findall(r"\b([A-Za-z]{3,9})\.? (\d{1,2}),? (\d{4})", t):
+        if m[:3].lower() in MONTHS and 1 <= int(d) <= 31:
+            out.add(f"{y}-{MONTHS[m[:3].lower()]:02d}-{int(d):02d}")
+    for d, m, y in re.findall(r"\b(\d{1,2})(?:st|nd|rd|th)? ([A-Za-z]{3,9}),? (\d{4})", t):
+        if m[:3].lower() in MONTHS and 1 <= int(d) <= 31:
+            out.add(f"{y}-{MONTHS[m[:3].lower()]:02d}-{int(d):02d}")
+    return out
 
 fetch_out = None
 probe_date = None
