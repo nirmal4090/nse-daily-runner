@@ -203,6 +203,12 @@ def _fetcher(rev):
     return fetch
 
 
+def _rcsv(path):
+    """Read a pinned CSV as strings with the encoding the lock would detect."""
+    from research import lockfile as LF
+    return pd.read_csv(path, dtype=str, keep_default_na=False, encoding=LF.encoding_of(path))
+
+
 def _commit(files, msg):
     retry(hf_sync.api.create_commit, hf_sync.repo_id(), repo_type="dataset", commit_message=msg,
           operations=[CommitOperationAdd(path_in_repo=f"{HFOUT}/{os.path.relpath(f, OUT)}", path_or_fileobj=f) for f in files])
@@ -524,7 +530,7 @@ def validate7():
     t.expect_raise("L8 integrity override refused", "loader", L.LoaderError, lambda: L.ResearchLoader(lock, fetch, overrides=[L.Override("hash_mismatch", "x", "y")]), "NON_OVERRIDABLE")
 
     # ---------------- independent recomputation: CA factors and raw = cm_unified (pyarrow reader, not the loader)
-    fa = pd.read_csv(fetch(C.REFERENCE_FILES["adjustment_factors"]), dtype=str, keep_default_na=False)
+    fa = _rcsv(fetch(C.REFERENCE_FILES["adjustment_factors"]))
     st = fa.status.str.split("|").str[0]
     t.add("C1 factor table counts unchanged from 6C-2", "corporate_actions", "applied 1367, boundary 24, held 1",
           f"applied {int((fa.applied == 'True').sum())}, boundary {int((st == 'not_applied:boundary_inconsistent').sum())}, held {int(st.str.startswith('not_applied:held').sum())}",
@@ -549,7 +555,7 @@ def validate7():
 
     # ---------------- point-in-time
     mt = rd("membership/index_membership.csv")
-    nc = pd.read_csv(fetch(C.REFERENCE_FILES["nifty50_changes"]), dtype=str, keep_default_na=False)
+    nc = _rcsv(fetch(C.REFERENCE_FILES["nifty50_changes"]))
     inc = nc[nc.information_available_session != ""]
     late = inc[inc.information_available_session > inc.effective_date]
     t.add("P1 index changes known no later than effective date", "point_in_time", 0, len(late), late.empty, "nifty50_changes_resolved.csv", "CRITICAL")
@@ -558,7 +564,7 @@ def validate7():
     dm = pd.read_parquet(out("membership/nifty50_daily_members.parquet"))
     sizes = dm.groupby("date").size()
     t.add("P2 Nifty 50 size every session", "point_in_time", "50 (51 on documented temporary-inclusion days)", dict(sizes.value_counts()), set(sizes.unique()) <= {50, 51}, "nifty50_daily_members.parquet", "HIGH")
-    cur = pd.read_csv(fetch("repair/06b_audit/probe/niftyindices_nifty50_current.csv"), dtype=str, keep_default_na=False)
+    cur = _rcsv(fetch("repair/06b_audit/probe/niftyindices_nifty50_current.csv"))
     symcol = [c for c in cur.columns if c.strip().lower() == "symbol"][0]
     last = set(dm[dm.date == dm.date.max()].symbol)
     t.add("P2b membership never uses the current list for the past", "point_in_time", "past sessions differ from today's list",
@@ -584,7 +590,7 @@ def validate7():
     t.add("P6 eligibility usable only from first observed session", "point_in_time", "available_for_signal_from == first_session",
           int((el.available_for_signal_from != el.first_session).sum()), (el.available_for_signal_from == el.first_session).all(), "stock_eligibility_spells.csv", "HIGH")
     sp = rd("security_master/symbol_spells.csv")
-    cont = pd.read_csv(fetch(C.REFERENCE_FILES["symbol_continuity"]), dtype=str, keep_default_na=False)
+    cont = _rcsv(fetch(C.REFERENCE_FILES["symbol_continuity"]))
     sess_all = rd("universe/trading_sessions.csv").session.tolist()
     s_pos = {d: i for i, d in enumerate(sess_all)}
     fut = 0
@@ -597,13 +603,13 @@ def validate7():
 
     # ---------------- survivorship
     spells = rd("universe/cm_universe_spells.csv")
-    eqlist = pd.read_csv(fetch("repair/06b_audit/probe/nse_equity_list.csv"), dtype=str, keep_default_na=False)
+    eqlist = _rcsv(fetch("repair/06b_audit/probe/nse_equity_list.csv"))
     current = set(eqlist.iloc[:, 0].str.strip())
     d0 = "2005-01-03"
     life = spells[(spells.first_observed <= d0) & (spells.last_observed >= d0)]
     gone = sorted(set(life.symbol) - current)
     t.add("S1 past universe includes securities absent from today's list", "survivorship", "> 0", len(gone), len(gone) > 0, f"in-life symbols on {d0} not in current NSE equity list", "CRITICAL")
-    dl_ = pd.read_csv(fetch(C.REFERENCE_FILES["nse_delisted"]), dtype=str, keep_default_na=False)
+    dl_ = _rcsv(fetch(C.REFERENCE_FILES["nse_delisted"]))
     dsyms = set(dl_.Symbol.str.strip()) & set(spells.symbol)
     tagged = set(spells[spells.end_reason == "nse_delisted_list"].symbol)
     t.add("S2 delisted securities kept and tagged", "survivorship", f"{len(dsyms)} observed delisted symbols kept", len(dsyms & set(spells.symbol)),
@@ -631,7 +637,7 @@ def validate7():
         b = pq.read_table(retry(hf_hub_download, hf_sync.repo_id(), l1, repo_type="dataset", token=hf_sync.api.token, revision=rev, cache_dir="/tmp/r7c"), columns=["date"]).to_pandas()
         na, nb = int((a.date.astype(str).str[:10] <= cutoff).sum()), int((b.date.astype(str).str[:10] <= cutoff).sum())
         t.add(f"D1 {ds} clean 2026 not stale up to cutoff", "loader", f"{nb} (L1 rows to cutoff)", na, na == nb, f"{l1} vs clean, dates <= {cutoff}", "HIGH")
-    fq = pd.read_csv(fetch(C.REFERENCE_FILES["fo_quarantine"]), dtype=str, keep_default_na=False)
+    fq = _rcsv(fetch(C.REFERENCE_FILES["fo_quarantine"]))
     hit = 0
     for y in sorted(set(fq.date.str[:4].astype(int))):
         c = pq.read_table(fetch(C.DATASETS["fo"]["pattern"].format(year=y)), columns=["date", "instrument", "symbol", "expiry", "strike", "option_type", "raw_line", "source_path"]).to_pandas()
