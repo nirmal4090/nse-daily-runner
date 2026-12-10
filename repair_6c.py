@@ -331,7 +331,7 @@ def parse_components(subject):
 
 
 BON = re.compile(r"\bbon\b(?=\s*[-:.]?\s*\d+\s*:\s*\d+)", re.I)
-SPL = re.compile(r"\bspl\b(?=\s*[-:.]?\s*(?:from\s*)?(?:rs|re)\b)", re.I)
+SPL = re.compile(r"\bspl(?=\s*[-:.]?\s*(?:from\s*)?(?:rs\.?|re\.?)?\s*[0-9.]+\s*/?-?\s*to\s*(?:rs|re)?\.?\s*[0-9])", re.I)
 
 
 def parse_components_v2(subject):
