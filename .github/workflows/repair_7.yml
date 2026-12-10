@@ -24,6 +24,6 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with: {python-version: '3.12'}
-      - run: pip install -r requirements.txt pyarrow pytest
+      - run: pip install -r requirements.txt pyarrow==18.1.0 pytest==8.3.4
       - run: python -m pytest -q tests
       - run: python repair_7.py ${{ matrix.task }}

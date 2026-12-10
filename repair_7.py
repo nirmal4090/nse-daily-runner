@@ -194,5 +194,85 @@ def open_items():
     print(json.dumps({"legacy_unmapped": len(summ["legacy_unmapped"]), "phase2_unmapped": len(summ["phase2_unmapped"]), "count_problems": len(summ["count_check_detail"])}))
 
 
+# ---------------------------------------------------------------------------------------------------------------- 7A
+def _fetcher(rev):
+    def fetch(path, revision=rev):
+        return retry(hf_hub_download, hf_sync.repo_id(), path, repo_type="dataset", token=hf_sync.api.token,
+                     revision=revision, cache_dir="/tmp/r7c")
+    return fetch
+
+
+def _commit(files, msg):
+    retry(hf_sync.api.create_commit, hf_sync.repo_id(), repo_type="dataset", commit_message=msg,
+          operations=[CommitOperationAdd(path_in_repo=f"{HFOUT}/{os.path.relpath(f, OUT)}", path_or_fileobj=f) for f in files])
+
+
+def pin():
+    """Change control first: pin the HF revision and every approved input (hash, rows, schema, dates) plus the cutoff."""
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    from research import config as C
+    from research import lockfile as LF
+    api, rid = hf_sync.api, hf_sync.repo_id()
+    rev = api.dataset_info(rid).sha
+    fetch = _fetcher(rev)
+    files, problems, through = {}, [], {}
+    for ds, spec in C.DATASETS.items():
+        if ds == "index_history":
+            names = [os.path.basename(f.path)[:-4] for f in api.list_repo_tree(rid, "index_history", repo_type="dataset", revision=rev)
+                     if f.path.endswith(".csv") and not f.path.endswith("summary.csv")]
+            for n in sorted(names):
+                p = spec["pattern"].format(name=n)
+                d = LF.describe_index_csv(fetch(p))
+                d["dataset"] = ds
+                files[p] = d
+            through[ds] = files[spec["pattern"].format(name="NIFTY_50")]["date_max"]
+            continue
+        for y in spec["years"]:
+            p = spec["pattern"].format(year=y)
+            d = LF.describe_parquet(fetch(p), spec["key"], spec["date_col"])
+            d["dataset"], d["year"] = ds, y
+            missing = [c for c in spec["required"] if c not in d["schema"]]
+            if missing:
+                problems.append(f"{p}: required columns missing {missing}")
+            if d.get("duplicate_keys"):
+                problems.append(f"{p}: {d['duplicate_keys']} duplicate keys on {spec['key']}")
+            files[p] = d
+        through[ds] = max(v["date_max"] for v in files.values() if v.get("dataset") == ds)
+        if spec.get("meta"):
+            files[spec["meta"]] = dict(LF.describe_json(fetch(spec["meta"])), dataset=ds)
+    for name, p in C.REFERENCE_FILES.items():
+        d = LF.describe_csv(fetch(p), {"lot_sizes": "to_date", "expiries": "last_seen", "fo_coverage": "date"}.get(name, "date"))
+        d["dataset"], d["name"] = "reference", name
+        files[p] = d
+    through["lot_sizes_labelled"] = files[C.REFERENCE_FILES["lot_sizes"]].get("date_max")
+    through["expiries_labelled_last_seen"] = files[C.REFERENCE_FILES["expiries"]].get("date_max")
+    cutoff = min(v for v in through.values() if v)
+    # derived-series freshness at pin time
+    meta = json.load(open(fetch(C.DATASETS["cm_adjusted"]["meta"])))
+    for y, b in meta["built_from_cm_unified"].items():
+        if files.get(f"cm_unified/cm_{y}.parquet", {}).get("sha256") != b["cm_unified_sha256"]:
+            problems.append(f"cm_adjusted {y} stale vs cm_unified at {rev[:12]}")
+    if meta.get("factors_sha256") != files[C.REFERENCE_FILES["adjustment_factors"]]["sha256"]:
+        problems.append("cm_adjusted built from another factor table")
+    lock = {"research_version": C.RESEARCH_VERSION, "hf_revision": rev, "runner_commit": os.environ.get("GITHUB_SHA", ""),
+            "created_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "cutoff_date": cutoff,
+            "cutoff_rule": "minimum over approved datasets of the last session each one covers (frozen research snapshot)",
+            "data_through": through, "adjustment_version": C.ADJUSTMENT_VERSION, "parser_version": C.PARSER_VERSION,
+            "files": files, "problems": problems}
+    os.makedirs(f"{OUT}/manifests", exist_ok=True)
+    body = json.dumps(lock, indent=1, sort_keys=True)
+    lock["lock_sha256"] = hashlib.sha256(body.encode()).hexdigest()
+    json.dump(lock, open(f"{OUT}/manifests/input_lock.json", "w"), indent=1, sort_keys=True)
+    _commit([f"{OUT}/manifests/input_lock.json"], f"phase 7 ({C.RESEARCH_VERSION}): input lock at {rev[:12]}")
+    print(json.dumps({"hf_revision": rev, "cutoff": cutoff, "files": len(files), "problems": len(problems), "data_through": through}))
+    if problems:
+        sys.exit(1)
+
+
+def load_lock():
+    p = retry(hf_hub_download, hf_sync.repo_id(), f"{HFOUT}/manifests/input_lock.json", repo_type="dataset", token=hf_sync.api.token, cache_dir="/tmp/r7l", force_download=True)
+    return json.load(open(p))
+
+
 if __name__ == "__main__":
-    {"open_items": open_items}[sys.argv[1]]()
+    {"open_items": open_items, "pin": pin}[sys.argv[1]]()
