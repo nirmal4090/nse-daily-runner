@@ -58,7 +58,9 @@ def test_membership_effective_vs_known():
                         "start_release_pdf": ["", "p"], "start_release_sha256": ["", "h"], "end_release_pdf": ["p", ""],
                         "end_release_sha256": ["h", ""], "start_revision_pdf": ["", ""], "end_revision_pdf": ["", ""],
                         "validation_status": ["ok", "ok"], "renamed_from_or_to": ["", ""]})
+    mem.loc[0, "isin"] = "INE000A01011"
     t = pit.membership_table(mem, S)
+    assert t.isin_.iloc[0] == "INE000A01011" if "isin_" in t else t["isin"].iloc[0] == "INE000A01011"
     assert pit.members_on(t, "2020-01-05") == {"A"} and pit.members_on(t, "2020-01-06") == {"B"}
     assert t.loc[t.symbol == "A", "effective_date"].iloc[0] is None     # coverage start is not an inclusion date
     try:

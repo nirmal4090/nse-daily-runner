@@ -123,7 +123,7 @@ def membership_table(mem, sessions):
     """Nifty 50 spells in the Phase 7 field layout. Effective and announcement dates stay separate."""
     nxt = {sessions[i]: sessions[i + 1] for i in range(len(sessions) - 1)}
     t = pd.DataFrame({
-        "index_name": mem["index"], "symbol": mem.symbol, "isin": mem.isin,
+        "index_name": mem["index"], "symbol": mem.symbol, "isin": mem["isin"],
         "membership_start_date": mem.effective_start,
         "membership_end_date": mem.effective_end_exclusive.replace("", None),
         "membership_end_rule": np.where(mem.effective_end_exclusive == "", "open (member at cutoff)", "exclusive: first session not a member"),

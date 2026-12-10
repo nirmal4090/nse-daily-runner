@@ -329,7 +329,7 @@ def build():
     cms = obs.groupby("symbol").date.agg(first_date="min", last_date="max").reset_index()
     sm = pit.security_master(cont, cms)
     sp = pit.symbol_spells(cont, sm)
-    isins = obs[obs.isin != ""].groupby("symbol").isin.agg(lambda s: "|".join(sorted(set(s))))
+    isins = obs[obs["isin"] != ""].groupby("symbol")["isin"].agg(lambda s: "|".join(sorted(set(s))))
     sm["isins_observed"] = sm.symbol.map(isins)
     files += [_write(sm, "security_master/security_master.csv"), _write(sp, "security_master/symbol_spells.csv")]
     rep["security_master"] = {"symbols": len(sm), "securities": int(sm.security_id.nunique()),
