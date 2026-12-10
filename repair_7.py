@@ -715,6 +715,7 @@ def manifest7():
             n = pq.ParquetFile(lp).metadata.num_rows
         rows.append({"path": f.path, "sha256": sha(lp), "bytes": os.path.getsize(lp), "rows": n})
     bm = pd.DataFrame(rows).sort_values("path")
+    bm["rows"] = bm["rows"].astype("Int64")
     # determinism: rebuild the pure outputs from the locked inputs and compare bytes
     ld = _loader(lock)
     det = {}
@@ -757,8 +758,9 @@ def manifest7():
     req = dict(research_types=["cross_sectional_equity", "index_membership_universe"], datasets=["cm_adjusted", "nifty50_membership"],
                start="2010-01-01", end="2015-12-31", indices=["NIFTY 50"])
     res = R.evaluate(req, oi)
-    _ = ld.cm("2010-01-01", "2010-03-31")
-    lin = lineage.run_record(ld, res, req, os.environ.get("GITHUB_SHA", ""), "example lineage record (Phase 7H)")
+    ld_run = _loader(lock)  # fresh loader: the lineage record must hold only this run's inputs and exclusions
+    _ = ld_run.cm("2010-01-01", "2010-03-31")
+    lin = lineage.run_record(ld_run, res, req, os.environ.get("GITHUB_SHA", ""), "example lineage record (Phase 7H)")
     json.dump(lin, open(f"{OUT}/manifests/example_run_lineage.json", "w"), indent=1, default=str)
     bm.to_csv(f"{OUT}/manifests/build_manifest.csv", index=False, lineterminator="\n")
     meta = {"research_version": RESEARCH_VERSION, "hf_revision_inputs": rev, "hf_revision_outputs_read": head, "input_lock_sha256": lock["lock_sha256"],
