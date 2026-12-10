@@ -160,7 +160,7 @@ class ResearchLoader:
         path = C.REFERENCE_FILES[name]
         if path in self._cache:
             return self._cache[path]
-        df = pd.read_csv(self.file(path), dtype=str, keep_default_na=False)
+        df = pd.read_csv(self.file(path), dtype=str, keep_default_na=False, encoding=self.lock["files"][path].get("encoding", "utf-8"))
         self._verify_frame(path, df, None)
         self._cache[path] = df
         return df
@@ -345,7 +345,7 @@ class ResearchLoader:
         start, end = self._window(start, end)
         path = C.DATASETS["index_history"]["pattern"].format(name=name)
         local = self.file(path)
-        lines = open(local, encoding="latin-1").read().splitlines()
+        lines = open(local, encoding=self.lock["files"][path].get("encoding", "utf-8")).read().splitlines()
         ex = self.table("index_exclusions")
         drop = {int(x) for x in ex[ex.path == path].raw_line}
         keep = [ln for i, ln in enumerate(lines, 1) if i not in drop]

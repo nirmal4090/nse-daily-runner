@@ -21,9 +21,18 @@ def describe_parquet(local, key=None, date_col="date"):
     return d
 
 
+def encoding_of(local):
+    try:
+        open(local, "rb").read().decode("utf-8")
+        return "utf-8"
+    except UnicodeDecodeError:
+        return "latin-1"
+
+
 def describe_csv(local, date_col=None):
-    df = pd.read_csv(local, dtype=str, keep_default_na=False)
-    d = {"sha256": sha256(local), "bytes": os.path.getsize(local), "rows": len(df), "schema": schema_of(df)}
+    enc = encoding_of(local)
+    df = pd.read_csv(local, dtype=str, keep_default_na=False, encoding=enc)
+    d = {"sha256": sha256(local), "bytes": os.path.getsize(local), "rows": len(df), "schema": schema_of(df), "encoding": enc}
     if date_col and date_col in df.columns and len(df):
         ds = df[date_col].str[:10]
         ds = ds[ds.str.match(r"\d{4}-\d{2}-\d{2}")]
@@ -33,8 +42,9 @@ def describe_csv(local, date_col=None):
 
 
 def describe_index_csv(local):
-    df = pd.read_csv(local, dtype={"date": str})
-    return {"sha256": sha256(local), "bytes": os.path.getsize(local), "rows": len(df), "schema": schema_of(df),
+    enc = encoding_of(local)
+    df = pd.read_csv(local, dtype={"date": str}, encoding=enc)
+    return {"sha256": sha256(local), "bytes": os.path.getsize(local), "rows": len(df), "schema": schema_of(df), "encoding": enc,
             "date_min": df.date.min(), "date_max": df.date.max(), "duplicate_keys": int(df.date.duplicated().sum())}
 
 
