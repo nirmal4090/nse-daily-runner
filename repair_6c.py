@@ -23,6 +23,8 @@ FLAGS = "integrity_report/final/audit/flagged_records.csv"
 P3OHLC = "repair/03_cm/ohlc/cm_ohlc_investigation.csv"
 CA = f"{B6}/sources/nse_corporate_actions/all.csv"
 VERSION = "6C-1"
+ADJ_VERSION = "6C-2"          # Stage 1 factors / cm_adjusted (parser v2, approved 2026-12-10); 6C-1 preserved under versions/6C-1/
+PARSER_VERSION = "stage1-parser-v2"
 
 
 def dl(local, patterns):
@@ -295,8 +297,8 @@ def symbols():
 RS = r"(?:rs\.?|re\.?|inr)?\s*([0-9]+(?:\.[0-9]+)?)"
 
 
-def parse_components(subject):
-    """Stage 1 components of one NSE record. Convention: adjusted = raw x product of factors of events with ex-session AFTER the row date.
+def parse_components_v1(subject):
+    """[6C-1, superseded] Stage 1 components of one NSE record. Convention: adjusted = raw x product of factors of events with ex-session AFTER the row date.
     bonus a:b -> b/(a+b); split FV X->Y (Y<X) -> Y/X; consolidation FV X->Y (Y>X) -> Y/X.
     Returns ({kind: factor}, derivation text) or ({}, reason). Bonus debentures / preference shares are not share bonuses."""
     s = subject.lower().replace(",", " ")
@@ -334,11 +336,23 @@ BON = re.compile(r"\bbon\b(?=\s*[-:.]?\s*\d+\s*:\s*\d+)", re.I)
 SPL = re.compile(r"\bspl(?=\s*[-:.]?\s*(?:from\s*)?(?:rs\.?|re\.?)?\s*[0-9.]+\s*/?-?\s*to\s*(?:rs|re)?\.?\s*[0-9])", re.I)
 
 
+NON_EQUITY = re.compile(r"\bbon(?:us)?\b[^0-9:;/|]{0,30}?\b(?:ncrps|ocrps|crps|rps|redeemable|preference|pref|debentures?|deb|ncds?|warrants?|bonds?)\b", re.I)
+
+
+def parse_components(subject):
+    """Stage 1 parser v2 (approved 2026-12-10). Security type first: a bonus of preference shares, debentures, NCDs, warrants or
+    bonds is not an equity bonus and yields no factor. Then NSE's pre-2011 abbreviations: 'Bon a:b' = bonus, 'Spl Rs X To Rs Y'
+    = face-value split (only when a face-value pair follows, so special dividends are untouched). Then the v1 ratio rules."""
+    if NON_EQUITY.search(subject):
+        return {}, "bonus_of_non_equity_security_not_stage1"
+    t = BON.sub("bonus", SPL.sub("split", subject))
+    if re.search(r"bonus", t, re.I) and re.search(r"\bspl\b(?!\s*[-.]?\s*(?:div|rs|re)\b)", t, re.I):
+        return {}, "spl_abbreviation_without_face_values"     # e.g. 'Agm/Spl/Bon-1:1': a split is announced but its ratio is not in the text
+    return parse_components_v1(t)
+
+
 def parse_components_v2(subject):
-    """Review preview only (not used by factors): 'Spl-Rs 10 To Rs 2' read as a split; bonus NCRPS/RPS (preference shares) excluded."""
-    if re.search(r"bonus\s*(?:issue\s*of\s*)?(?:ncrps|ocrps|crps|rps)\b", subject, re.I):
-        return {}, "bonus_debenture_or_preference_not_stage1"
-    return parse_components(BON.sub("bonus", SPL.sub("split", subject)))
+    return parse_components(subject)
 
 
 def price_series(cm_by_symbol, symbols):
@@ -366,7 +380,21 @@ def factors():
     local = dl("/tmp/fa", [CA, "cm_unified/cm_*.parquet", f"{HF}/symbol_continuity.csv"])
     ca = pd.read_csv(f"{local}/{CA}", dtype=str, keep_default_na=False)
     ca["exd"] = pd.to_datetime(ca.exDate, format="%d-%b-%Y", errors="coerce").dt.strftime("%Y-%m-%d")
-    st1 = ca[ca.subject.str.contains(r"bonus|split|sub-?division|consolidat", case=False, regex=True)].copy()
+    ca["nse_row"] = range(2, len(ca) + 2)
+    v1_scope = ca.subject.str.contains(r"bonus|split|sub-?division|consolidat", case=False, regex=True)
+    scope = v1_scope | ca.subject.str.contains(SPL) | ca.subject.str.contains(BON)
+    # every NSE record re-processed: v1 and v2 classification side by side
+    cl = ca[["nse_row", "symbol", "isin", "exDate", "subject"]].copy()
+    cl["v1_in_scope"], cl["v2_in_scope"] = v1_scope.values, scope.values
+    p1 = [parse_components_v1(x) if f else ({}, "") for x, f in zip(ca.subject, v1_scope)]
+    p2 = [parse_components(x) if f else ({}, "") for x, f in zip(ca.subject, scope)]
+    cl["v1_components"], cl["v1_reason"] = [json.dumps(a, sort_keys=True) for a, _ in p1], [b for _, b in p1]
+    cl["v2_components"], cl["v2_reason"] = [json.dumps(a, sort_keys=True) for a, _ in p2], [b for _, b in p2]
+    cl["changed"] = (cl.v1_in_scope != cl.v2_in_scope) | (cl.v1_components != cl.v2_components)
+    cl["parser_version"] = PARSER_VERSION
+    os.makedirs(OUT, exist_ok=True)
+    cl.to_csv(f"{OUT}/ca_stage1_classification.csv", index=False)
+    st1 = ca[scope].copy()
     pc = [parse_components(x) for x in st1.subject]
     st1["components"] = [json.dumps(c[0]) for c in pc]
     st1["derivation"] = [c[1] for c in pc]
@@ -434,7 +462,8 @@ def factors():
                         "event are multiplied, prices on/after ex_session unchanged; volume divided by the same product")
     fe["availability"] = ["announcement_date recorded" if a else "NSE gives no announcement date; treat as known no earlier than ex_session"
                           for a in fe.announcement_date]
-    fe["version"] = VERSION
+    fe["version"] = ADJ_VERSION
+    fe["parser_version"] = PARSER_VERSION
     os.makedirs(OUT, exist_ok=True)
     fe.to_csv(f"{OUT}/adjustment_factors.csv", index=False)
     s = {"nse_stage1_records": len(st1), "events": len(fe), "parse_status": fe.parse_status.value_counts().astype(int).to_dict(),
@@ -442,9 +471,12 @@ def factors():
          "applied_via_other_symbol": int((fe.applied & fe.apply_symbols.str.contains("\\|")).sum()),
          "applied_by_year": fe[fe.applied].ex_date.str[:4].value_counts().sort_index().astype(int).to_dict(),
          "applied_with_announcement_date": int((fe.applied & (fe.announcement_date != "")).sum()),
-         "ca_source_sha256": sha(f"{local}/{CA}"), "code_sha256": code_sha(), "version": VERSION}
+         "ca_records_processed": len(ca), "classification_changed_v1_to_v2": int(cl.changed.sum()), "parser_version": PARSER_VERSION,
+         "previous_version_preserved_at": f"{HF}/versions/6C-1/",
+         "ca_source_sha256": sha(f"{local}/{CA}"), "code_sha256": code_sha(), "version": ADJ_VERSION}
     json.dump(s, open(f"{OUT}/adjustment_factors_summary.json", "w"), indent=1, default=str)
-    commit([f"{OUT}/adjustment_factors.csv", f"{OUT}/adjustment_factors_summary.json"], "phase 6C: Stage 1 adjustment factors")
+    commit([f"{OUT}/adjustment_factors.csv", f"{OUT}/adjustment_factors_summary.json", f"{OUT}/ca_stage1_classification.csv"],
+           f"phase 6C: Stage 1 adjustment factors {ADJ_VERSION} ({PARSER_VERSION})")
     print(json.dumps({k: v for k, v in s.items() if not k.endswith("sha256")}, default=str))
 
 
@@ -472,7 +504,7 @@ def adjusted():
             if c in df:
                 df[f"adj_{c}"] = pd.to_numeric(df[c], errors="coerce") * fac
         df["adj_volume"] = pd.to_numeric(df.volume, errors="coerce") / fac
-        df["adjustment_version"] = VERSION
+        df["adjustment_version"] = ADJ_VERSION
         p = f"{OUT}/cm_adjusted/cm_adjusted_{y}.parquet"
         df.to_parquet(p, index=False)
         files.append(p)
@@ -482,10 +514,11 @@ def adjusted():
     s = {"built_from_cm_unified": built, "staleness_rule": "valid only while each cm_unified year file still has the SHA-256 recorded here; "
          "cm_unified is extended daily, so a loader must rebuild or refuse when a hash differs", "rows": tot["rows"], "rows_with_factor_not_1": tot["rows_adjusted"], "events_applied": len(fe), "symbols": len(ev),
          "description": "Adjusted for verified, recorded NSE splits, bonuses and consolidations only (Stage 1). Coverage before 2005 is incomplete. Not fully adjusted.",
-         "code_sha256": code_sha(), "factors_sha256": sha(f"{local}/{HF}/adjustment_factors.csv"), "version": VERSION}
+         "code_sha256": code_sha(), "factors_sha256": sha(f"{local}/{HF}/adjustment_factors.csv"), "version": ADJ_VERSION,
+         "parser_version": PARSER_VERSION, "previous_version_preserved_at": f"{HF}/versions/6C-1/"}
     json.dump(s, open(f"{OUT}/cm_adjusted/summary.json", "w"), indent=1)
     files.append(f"{OUT}/cm_adjusted/summary.json")
-    commit(files, "phase 6C: cm_adjusted Stage 1 research series")
+    commit(files, f"phase 6C: cm_adjusted Stage 1 research series {ADJ_VERSION}")
     print(json.dumps({k: v for k, v in s.items() if not k.endswith("sha256")}))
 
 
@@ -541,7 +574,12 @@ def validate():
     fe = R("adjustment_factors.csv")
     def my_kinds(t):
         t = t.lower()
-        if "deb" in t or "preference" in t:
+        # security type: only equity-share bonuses count
+        if "bon" in t and re.search(r"deb|preference|ncrps|\brps\b|\bncd|warrant|redeemable", t):
+            return {}
+        t = re.sub(r"\bbon\b", "bonus", t)
+        t = re.sub(r"\bspl(?=[^a-z0-9]{0,4}(?:rs|re)?\.?\s*[0-9.]+\s*/?-?\s*to)", "split", t)
+        if "bonus" in t and re.search(r"\bspl\s*/", t):
             return {}
         k = {}
         for a_, b_ in re.findall(r"bonus[^0-9:]*?([0-9]+)\s*:\s*([0-9]+)", t):
@@ -549,7 +587,9 @@ def validate():
         mm = re.search(r"split|sub-?division|consolidat", t)
         if mm:
             tail = t[mm.start():]
-            nums = re.findall(r"(?:rs|re)\.?\s*([0-9]+(?:\.[0-9]+)?)", tail) or re.findall(r"([0-9]+(?:\.[0-9]+)?)", tail)
+            nums = re.findall(r"(?:rs|re)\.?\s*([0-9]+(?:\.[0-9]+)?)", tail)
+            if len(nums) < 2:
+                nums = re.findall(r"([0-9]+(?:\.[0-9]+)?)", tail)
             if len(nums) >= 2:
                 k["fv"] = float(nums[1]) / float(nums[0])
         return k
@@ -580,7 +620,9 @@ def validate():
         bmis += not (abs(resid) < abs(math.log(imp)) and abs(resid) <= math.log(1.35))
     check("applied_events_boundary_recomputed", bmis == 0, bmis)
     applied = [r for r in fe if r["applied"] == "True"]
-    check("applied_only_stage1_types", all(re.search(r"bonus|split|sub-?division|consolidat", r["nse_subject"], re.I) for r in applied))
+    check("applied_only_stage1_types", all(re.search(r"bonus|split|sub-?division|consolidat|\bbon\b|\bspl\b", r["nse_subject"], re.I) for r in applied))
+    check("no_applied_factor_from_non_equity_bonus", not [r for r in applied if re.search(r"ncrps|\brps\b|preference|debenture|\bncd", r["nse_subject"], re.I)])
+    check("factor_table_parser_version", all(r.get("parser_version") == PARSER_VERSION and r["version"] == ADJ_VERSION for r in fe))
     # adjusted series: raw columns identical, factor recomputed independently, row counts equal
     evs = defaultdict(list)
     for r in applied:
@@ -1260,7 +1302,7 @@ def conditions():
     st_rule = r"bonus|split|sub-?division|consolidat"
     scope2 = sub.str.contains(st_rule, regex=True) | ca.subject.str.contains(SPL) | ca.subject.str.contains(BON)
     pv = ca[scope2].copy()
-    pv["v1"] = [json.dumps(parse_components(x)[0], sort_keys=True) if re.search(st_rule, x, re.I) else "not_in_scope" for x in pv.subject]
+    pv["v1"] = [json.dumps(parse_components_v1(x)[0], sort_keys=True) if re.search(st_rule, x, re.I) else "not_in_scope" for x in pv.subject]
     pv["v2"] = [json.dumps(parse_components_v2(x)[0], sort_keys=True) for x in pv.subject]
     pv["v2_derivation"] = [parse_components_v2(x)[1] for x in pv.subject]
     ch = pv[pv.v1 != pv.v2].copy()
@@ -1323,5 +1365,101 @@ def conditions():
     print(json.dumps(out, default=str))
 
 
+V1 = f"{HF}/versions/6C-1"
+
+
+def snapshot_6c1():
+    """Preserve the 6C-1 Stage 1 output (factors and cm_adjusted) before the approved parser fix: server-side copy, one commit."""
+    from huggingface_hub import CommitOperationCopy
+    api, rid = hf_sync.api, hf_sync.repo_id()
+    files = [f for f in api.list_repo_files(rid, repo_type="dataset")
+             if f in (f"{HF}/adjustment_factors.csv", f"{HF}/adjustment_factors_summary.json") or f.startswith(f"{HF}/cm_adjusted/")]
+    if any(f.startswith(V1) for f in api.list_repo_files(rid, repo_type="dataset")):
+        print(json.dumps({"snapshot": "already_exists", "files": len(files)}))
+        return
+    ops = [CommitOperationCopy(src_path_in_repo=f, path_in_repo=f.replace(f"{HF}/", f"{V1}/", 1)) for f in files]
+    retry(api.create_commit, rid, repo_type="dataset", operations=ops, commit_message="phase 6C: preserve Stage 1 version 6C-1 before parser v2")
+    print(json.dumps({"snapshot": "created", "files": len(files)}))
+
+
+def factor_diff():
+    """Before/after (6C-1 vs 6C-2): every added, removed or changed factor; cm_adjusted rows and symbols that change; checks."""
+    local = dl("/tmp/fd", [f"{V1}/*", f"{V1}/cm_adjusted/*", f"{HF}/adjustment_factors.csv", f"{HF}/ca_stage1_classification.csv",
+                           f"{HF}/cm_adjusted/*", "cm_unified/cm_*.parquet", CA, f"{B6}/sources/nse_corporate_actions/*.json"])
+    old = pd.read_csv(f"{local}/{V1}/adjustment_factors.csv", dtype=str, keep_default_na=False)
+    new = pd.read_csv(f"{local}/{HF}/adjustment_factors.csv", dtype=str, keep_default_na=False)
+    k = ["symbol", "ex_date"]
+    m = old.merge(new, on=k, how="outer", suffixes=("_old", "_new"), indicator=True)
+    def chg(r):
+        ao, an = r.applied_old == "True", r.applied_new == "True"
+        if ao and not an:
+            return "removed"
+        if an and not ao:
+            return "added"
+        if ao and an and abs(float(r.factor_old) - float(r.factor_new)) > 1e-12:
+            return "changed"
+        return ""
+    m["change"] = m.apply(chg, axis=1)
+    D = m[m.change != ""][k + ["change", "nse_subject_old", "nse_subject_new", "factor_old", "factor_new", "status_old", "status_new",
+                               "apply_symbols_new", "ex_session_new", "residual_move_after_factor_new"]].copy()
+    # verify each added/changed event's NSE text verbatim in the original NSE API year files
+    raw = set()
+    for f in glob.glob(f"{local}/{B6}/sources/nse_corporate_actions/*.json"):
+        try:
+            for rec in json.load(open(f)):
+                raw.add((str(rec.get("symbol", "")).strip(), str(rec.get("exDate", "")).strip(), str(rec.get("subject", "")).strip()))
+        except Exception:
+            pass
+    def in_raw(r):
+        if r.change not in ("added", "changed"):
+            return ""
+        d = pd.Timestamp(r.ex_date).strftime("%d-%b-%Y")
+        subs = [x.strip() for x in str(r.nse_subject_new).split(" || ")]
+        return all((r.symbol, d, x) in raw for x in subs)
+    D["nse_text_verbatim_in_original_api_files"] = D.apply(in_raw, axis=1)
+    os.makedirs(f"{OUT}/parser_v2", exist_ok=True)
+    D.to_csv(f"{OUT}/parser_v2/factor_changes_6C-1_to_6C-2.csv", index=False)
+    # cm_adjusted rows/symbols changed; raw columns of 6C-2 identical to cm_unified
+    rows_changed, syms, raw_diff, rows_total = 0, set(), 0, 0
+    per_year = []
+    for f in sorted(glob.glob(f"{local}/cm_unified/cm_*.parquet")):
+        y = re.search(r"cm_(\d{4})", f).group(1)
+        u = pd.read_parquet(f)
+        a1 = pd.read_parquet(f"{local}/{V1}/cm_adjusted/cm_adjusted_{y}.parquet", columns=["date", "symbol", "series", "adj_factor"])
+        a2 = pd.read_parquet(f"{local}/{HF}/cm_adjusted/cm_adjusted_{y}.parquet")
+        rows_total += len(a2)
+        raw_diff += int(sum((u[c].astype(str).values != a2[c].astype(str).values).sum() for c in u.columns)) if len(u) == len(a2) else 10**9
+        j = a2[["date", "symbol", "series", "adj_factor"]].merge(a1, on=["date", "symbol", "series"], how="left", suffixes=("", "_v1"))
+        ch = (j.adj_factor - j.adj_factor_v1.fillna(1.0)).abs() > 1e-12
+        rows_changed += int(ch.sum())
+        syms |= set(j.symbol[ch])
+        per_year.append({"year": y, "rows": len(a2), "rows_factor_changed": int(ch.sum()), "rows_new_since_6C-1": int(j.adj_factor_v1.isna().sum())})
+    pd.DataFrame(per_year).to_csv(f"{OUT}/parser_v2/cm_adjusted_rows_changed_by_year.csv", index=False)
+    ap = new[new.applied == "True"]
+    cls = pd.read_csv(f"{local}/{HF}/ca_stage1_classification.csv", dtype=str, keep_default_na=False)
+    ncrps = cls[cls.subject.str.contains(r"ncrps|\brps\b|preference|debenture", case=False, regex=True) & cls.subject.str.contains(r"\bbon", case=False, regex=True)]
+    ncrps_applied = ap[ap.nse_subject.str.contains(r"ncrps|\brps\b|preference|debenture", case=False, regex=True)]
+    summ = {
+        "ca_records_processed": len(cls), "classification_changed": int((cls.changed == "True").sum()),
+        "applied_before": int((old.applied == "True").sum()), "applied_after": int(len(ap)),
+        "added": int((D.change == "added").sum()), "removed": int((D.change == "removed").sum()), "changed": int((D.change == "changed").sum()),
+        "removed_list": D[D.change == "removed"][k].astype(str).agg(" ".join, axis=1).tolist(),
+        "changed_list": D[D.change == "changed"][k].astype(str).agg(" ".join, axis=1).tolist(),
+        "added_text_verified_verbatim": int((D.nse_text_verbatim_in_original_api_files == True).sum()),
+        "boundary_rejected_before": int(old.status.str.startswith("not_applied:boundary_inconsistent").sum()),
+        "boundary_rejected_after": int(new.status.str.startswith("not_applied:boundary_inconsistent").sum()),
+        "non_equity_bonus_records": len(ncrps), "non_equity_bonus_records_with_components": int((ncrps.v2_components != "{}").sum()),
+        "non_equity_bonus_factors_applied": len(ncrps_applied),
+        "applied_duplicate_company_event": int(ap.duplicated(["company_key", "ex_session"]).sum()),
+        "applied_conflicting_same_symbol_session": int(ap.groupby(["apply_symbols", "ex_session"]).factor.nunique().gt(1).sum()),
+        "cm_adjusted_rows": rows_total, "cm_adjusted_rows_factor_changed": rows_changed, "cm_adjusted_symbols_changed": len(syms),
+        "raw_cells_differing_from_cm_unified": raw_diff,
+        "status_after": new.status.str.split("|").str[0].value_counts().astype(int).to_dict(),
+    }
+    json.dump(summ, open(f"{OUT}/parser_v2/summary.json", "w"), indent=1, default=str)
+    commit(sorted(glob.glob(f"{OUT}/parser_v2/*")), "phase 6C: parser v2 before/after reconciliation")
+    print(json.dumps({x: v for x, v in summ.items() if not x.endswith("_list")}, default=str))
+
+
 if __name__ == "__main__":
-    {"labels": labels, "completeness": completeness, "symbols": symbols, "factors": factors, "adjusted": adjusted, "validate": validate, "press": press, "manifest": manifest, "register": register, "press_text": press_text, "press_rest": press_rest, "press_scan": press_scan, "membership": membership, "validate_membership": validate_membership, "conditions": conditions}[sys.argv[1]]()
+    {"labels": labels, "completeness": completeness, "symbols": symbols, "factors": factors, "adjusted": adjusted, "validate": validate, "press": press, "manifest": manifest, "register": register, "press_text": press_text, "press_rest": press_rest, "press_scan": press_scan, "membership": membership, "validate_membership": validate_membership, "conditions": conditions, "snapshot_6c1": snapshot_6c1, "factor_diff": factor_diff}[sys.argv[1]]()
