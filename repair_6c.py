@@ -860,7 +860,8 @@ def membership():
     import bisect
     cited = sorted(set(pd.read_csv("reference_data/nifty50_changes.csv", dtype=str, keep_default_na=False)[["release", "revision_release"]].values.ravel()) - {""})
     texts = [f"{HF}/press/{d}/{k}{x}" for k in cited for d in ("layout", "layout_other") for x in (".txt", ".ocr.txt")]
-    local = dl("/tmp/mb", [f"{HF}/press/index_change_releases.csv", f"{HF}/press/other_releases.csv", *texts,
+    pdfs = [f"{HF}/press/{d}/{k}.pdf" for k in cited for d in ("pdf", "pdf_other")]
+    local = dl("/tmp/mb", [f"{HF}/press/index_change_releases.csv", f"{HF}/press/other_releases.csv", *texts, *pdfs,
                            f"{B6}/probe/niftyindices_nifty50_current.csv", f"{HF}/symbol_continuity.csv", "cm_unified/cm_*.parquet"])
     meta, text = _release_meta(local)
     ch = pd.read_csv("reference_data/nifty50_changes.csv", dtype=str, keep_default_na=False)
@@ -910,6 +911,25 @@ def membership():
                     "revision_pdf": rev.get("pdf", ""), "revision_sha256": rev.get("sha256", ""),
                     "company_named_in_release_text": name_found})
     rs = pd.DataFrame(res).drop(columns=["Index"])
+    # information availability: the archive gives a release date but no publication time. Conservative rule: a release is usable
+    # from the first trading session AFTER its release date (a release dated D may have appeared after D's close).
+    def next_session_after(d):
+        i = bisect.bisect_right(sessions, d)
+        return sessions[i] if i < len(sessions) else ""
+    rs["publication_time"] = "not published in the archive"
+    rs["information_available_session"] = rs.announcement_date.map(next_session_after)
+    rs["available_on_or_before_effective"] = rs.information_available_session <= rs.effective_date
+    from pypdf import PdfReader
+    pdfmeta = {}
+    for p in set(rs.release_pdf) | set(rs.revision_pdf):
+        if p and os.path.exists(f"{local}/{p}"):
+            try:
+                md = PdfReader(f"{local}/{p}").metadata or {}
+                pdfmeta[p] = (str(md.get("/CreationDate", "")), str(md.get("/ModDate", "")))
+            except Exception:
+                pdfmeta[p] = ("unreadable", "")
+    rs["release_pdf_creation_date_metadata"] = rs.release_pdf.map(lambda p: pdfmeta.get(p, ("", ""))[0])
+    rs["release_pdf_mod_date_metadata"] = rs.release_pdf.map(lambda p: pdfmeta.get(p, ("", ""))[1])
 
     # 2. renames that affect constituents: approved continuity links + documented manual renames
     sc = pd.read_csv(f"{local}/{HF}/symbol_continuity.csv", dtype=str, keep_default_na=False)
@@ -1000,7 +1020,10 @@ def membership():
                      "end_release_sha256": ei.release_sha256 if ei else "", "end_revision_pdf": ei.revision_pdf if ei else "",
                      "renamed_from_or_to": (f"from {sr.old_symbol} ({sr.source})" if sr is not None else "") + (f" to {er.new_symbol} ({er.source})" if er is not None else ""),
                      "cm_trading_coverage": cov, "validation_status": status,
-                     "available_for_backtest_from": si.announcement_date if si else ("continuation_of_previous_symbol" if sr is not None else "")})
+                     "start_information_available_session": si.information_available_session if si else "",
+                     "end_information_available_session": ei.information_available_session if ei else "",
+                     "available_for_backtest_from": si.information_available_session if si else ("continuation_of_previous_symbol" if sr is not None else ""),
+                     "availability_rule": "first trading session after the release date (no publication time in the archive); membership itself starts at effective_start"})
     mem = pd.DataFrame(rows)
     # 5. reconciliation and evidence checks
     inc_to_2021 = int(((rs.action == "include") & (rs.effective_date <= "2021-12-31") & ~rs.note.str.contains("temporary")).sum())
@@ -1018,7 +1041,8 @@ def membership():
           "releases": int(rs.release.nunique()), "symbols_unresolved": len(unresolved_sym), "release_pdf_missing": len(no_pdf),
           "company_not_named_in_release_text": len(no_name), "walkback_errors": len(errors), "spells": len(mem),
           "spells_status": mem.validation_status.value_counts().astype(int).to_dict(), "spells_low_cm_coverage": len(low_cov),
-          "inclusions_1999_to_2021_permanent": inc_to_2021, "nse_25_year_journey_inclusions_1996_to_2021": 101,
+          "inclusions_1999_to_2021_permanent": inc_to_2021,
+          "changes_available_after_effective_date": int((~rs.available_on_or_before_effective & (rs.effective_date >= start)).sum()), "nse_25_year_journey_inclusions_1996_to_2021": 101,
           "extra_security_periods": extra, "renames_applied": int(sum(bool(x["renames"]) for x in log)),
           "code_sha256": code_sha(), "curated_table_sha256": sha("reference_data/nifty50_changes.csv")}
     json.dump(sm, open(f"{OUT}/{MEM}/summary.json", "w"), indent=1, default=str)
@@ -1088,7 +1112,12 @@ def validate_membership():
     check("exclusion_spells_match_documented_exclusion", all((m["symbol"], m["effective_end_exclusive"]) in exc for m in mem if m["end_event"] == "exclusion"))
     # availability: announcement strictly before effective date; backtest availability never before announcement
     check("announcement_before_effective", all(c["announcement_date"] < c["effective_date"] for c in chg), [c["release"] for c in chg if c["announcement_date"] >= c["effective_date"]][:5])
-    check("availability_not_before_announcement", all(m["available_for_backtest_from"] in ("", "continuation_of_previous_symbol") or m["available_for_backtest_from"] == m["start_announcement_date"] for m in mem))
+    import bisect
+    check("information_available_strictly_after_release_date", all(c["information_available_session"] > c["announcement_date"] for c in chg if c["effective_date"] >= start))
+    check("spell_availability_equals_change_availability", all(m["available_for_backtest_from"] in ("", "continuation_of_previous_symbol") or
+          any(c["symbol"] == m["symbol"] and c["effective_date"] == m["effective_start"] and c["action"] == "include" and c["information_available_session"] == m["available_for_backtest_from"] for c in chg) for m in mem))
+    late = [c["release"] + ":" + c["symbol"] for c in chg if c["effective_date"] >= start and c["information_available_session"] > c["effective_date"]]
+    res["changes_known_only_after_effective_date"] = late
     # evidence: every change in coverage has a release PDF whose SHA-256 matches the archive, and names the company
     pdfs = [c for c in chg if c["effective_date"] >= start]
     hb = 0
