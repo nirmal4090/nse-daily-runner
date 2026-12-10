@@ -330,6 +330,16 @@ def parse_components(subject):
     return comp, "; ".join(parts)
 
 
+SPL = re.compile(r"\bspl\b(?=\s*[-:.]?\s*(?:from\s*)?(?:rs|re)\b)", re.I)
+
+
+def parse_components_v2(subject):
+    """Review preview only (not used by factors): 'Spl-Rs 10 To Rs 2' read as a split; bonus NCRPS/RPS (preference shares) excluded."""
+    if re.search(r"bonus\s*(?:issue\s*of\s*)?(?:ncrps|ocrps|crps|rps)\b", subject, re.I):
+        return {}, "bonus_debenture_or_preference_not_stage1"
+    return parse_components(SPL.sub("split", subject))
+
+
 def price_series(cm_by_symbol, symbols):
     """One close per day across the given symbols (same company: CA symbol, ISIN-sharing and linked predecessor symbols)."""
     parts = [cm_by_symbol[s] for s in symbols if s in cm_by_symbol]
@@ -1245,6 +1255,65 @@ def conditions():
     Y.to_csv(f"{OUT}/{COND}/cm_adjusted_vs_cm_unified.csv", index=False)
     out["c5"] = {"years": len(Y), "rows_unified": int(Y.cm_unified_rows.sum()), "rows_adjusted": int(Y.cm_adjusted_rows.sum()),
                  "years_not_identical": Y[(~Y.keys_identical_in_order) | (Y.raw_column_cells_differing != 0) | (Y.missing_raw_columns_in_adjusted != "")].year.tolist()}
+    # ---- parser review found by condition 2 (preview only; factors unchanged until approved)
+    st_rule = r"bonus|split|sub-?division|consolidat"
+    scope2 = sub.str.contains(st_rule, regex=True) | ca.subject.str.contains(SPL)
+    pv = ca[scope2].copy()
+    pv["v1"] = [json.dumps(parse_components(x)[0], sort_keys=True) if re.search(st_rule, x, re.I) else "not_in_scope" for x in pv.subject]
+    pv["v2"] = [json.dumps(parse_components_v2(x)[0], sort_keys=True) for x in pv.subject]
+    pv["v2_derivation"] = [parse_components_v2(x)[1] for x in pv.subject]
+    ch = pv[pv.v1 != pv.v2].copy()
+    sc_links = defaultdict(set)
+    for r in sc[sc.join_histories == "True"].itertuples():
+        sc_links[r.new_symbol].add(r.old_symbol)
+    cmc = load_cm(local, ("date", "symbol", "series", "isin", "close"))
+    cmc = cmc[cmc.series.isin(["EQ", "BE", "BZ", "SM", "ST"])]
+    isin_syms = defaultdict(set)
+    for i_, s_ in cmc[cmc["isin"].fillna("") != ""][["isin", "symbol"]].drop_duplicates().itertuples(index=False):
+        isin_syms[i_].add(s_)
+    cmc["p"] = cmc.series.map({"EQ": 0, "BE": 1, "BZ": 2, "SM": 3, "ST": 4})
+    cmc = cmc.sort_values(["symbol", "date", "p"]).drop_duplicates(["symbol", "date"])
+    by_sym = {s_: g[["date", "close", "p"]] for s_, g in cmc[cmc.symbol.isin(set(ch.symbol) | {o for n in ch.symbol for o in sc_links.get(n, ())})].groupby("symbol")}
+    rows = []
+    for r in ch.itertuples():
+        comp = json.loads(r.v2)
+        f2 = math.prod(comp.values()) if comp else None
+        rec = {"nse_row": r.nse_row, "symbol": r.symbol, "ex_date": r.exd, "subject": r.subject, "current_parse": r.v1, "revised_parse": r.v2,
+               "revised_derivation": r.v2_derivation, "revised_factor": f2 if f2 else "", "boundary_result_if_revised": ""}
+        if f2:
+            dts, cls_ = price_series(by_sym, company_symbols(r.symbol, r.isin, sc_links, isin_syms))
+            i = bisect.bisect_left(dts, r.exd) if dts else 0
+            if dts and 0 < i < len(dts):
+                imp = cls_[i] / cls_[i - 1] if cls_[i - 1] else 1e-9
+                res_ = math.log(imp) - math.log(f2)
+                ok = abs(res_) < abs(math.log(imp)) and abs(res_) <= math.log(1.35)
+                rec.update(boundary_result_if_revised=("would_apply" if ok else "would_stay_rejected"), implied_ratio=round(imp, 4),
+                           residual_after_factor=round(math.exp(res_) - 1, 4), pre_session=dts[i - 1], ex_session=dts[i])
+            else:
+                rec["boundary_result_if_revised"] = "no_cm_prices"
+        else:
+            rec["boundary_result_if_revised"] = "not_stage1_under_revised_parse"
+        rows.append(rec)
+    P = pd.DataFrame(rows)
+    P.to_csv(f"{OUT}/{COND}/parser_review_preview.csv", index=False)
+    out["parser_review"] = {"records_changed": len(P), "newly_in_scope": int((P.current_parse == "not_in_scope").sum()) if len(P) else 0,
+                            "result": P.boundary_result_if_revised.value_counts().astype(int).to_dict() if len(P) else {}}
+    # ---- rejected events: is there a session within +-5 of the NSE ex-date whose move matches the ratio? (information only)
+    near = []
+    for r in rej.itertuples():
+        dts, cls_ = price_series({r.symbol: cmc[cmc.symbol == r.symbol][["date", "close", "p"]]}, [r.symbol])
+        i = bisect.bisect_left(dts, r.ex_date) if dts else 0
+        best = ""
+        for k in range(max(1, i - 5), min(len(dts), i + 6)):
+            imp = cls_[k] / cls_[k - 1] if cls_[k - 1] else 0
+            if imp > 0 and abs(math.log(imp) - math.log(float(r.factor))) <= math.log(1.10):
+                best = f"{dts[k]} ratio {imp:.4f}"
+                break
+        near.append(best)
+    R2 = rej[cols].copy()
+    R2["ratio_matched_within_5_sessions"] = near
+    R2.to_csv(f"{OUT}/{COND}/boundary_rejected_events.csv", index=False)
+    out["c2"]["rejected_28"]["ratio_matched_on_nearby_session"] = int(sum(bool(x) for x in near))
     json.dump(out, open(f"{OUT}/{COND}/summary.json", "w"), indent=1, default=str)
     commit(sorted(glob.glob(f"{OUT}/{COND}/*")), "phase 6C review: conditions 1, 2, 4, 5 reconciliations")
     print(json.dumps(out, default=str))
