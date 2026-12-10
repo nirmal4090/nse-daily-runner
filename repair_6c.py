@@ -886,6 +886,8 @@ def membership():
         how = "cm_trading_in_window" if sym else ""
         if not sym and temp:
             sym, how = cands[0], "not_yet_listed_spun_off_entity"
+        if not sym and r.effective_date < sessions[0]:
+            how = "before_cm_data_coverage"
         diag = ""
         if not sym:
             pre = cands[0][:3]
@@ -893,8 +895,10 @@ def membership():
         rel = meta.get(r.release, {})
         rev = meta.get(r.revision_release, {}) if r.revision_release else {}
         t = text.get(r.release, "") + " " + (text.get(r.revision_release, "") if r.revision_release else "")
-        word = re.sub(r"[^A-Za-z]", "", r.company_name.split()[0]).lower()
-        name_found = bool(word) and word[:5] in re.sub(r"[^A-Za-z]", "", t).lower()
+        words = [w for w in re.sub(r"\(.*?\)", " ", r.company_name).split() if w.lower().strip(".") not in ("the", "ltd", "limited")][:2]
+        core = re.sub(r"[^a-z]", "", "".join(words).lower())
+        tn = re.sub(r"[^a-z]", "", t.lower())
+        name_found = (len(core) >= 4 and core in tn) or bool(sym and re.search(r"(?<![A-Z0-9])" + re.escape(sym) + r"(?![A-Z0-9])", t))
         res.append({**r._asdict(), "symbol": sym, "symbol_resolved_by": how, "symbol_diagnostic": diag,
                     "release_pdf": rel.get("pdf", ""), "release_sha256": rel.get("sha256", ""), "release_listed_date": rel.get("release_date", ""),
                     "revision_pdf": rev.get("pdf", ""), "revision_sha256": rev.get("sha256", ""),
