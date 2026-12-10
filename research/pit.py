@@ -227,9 +227,12 @@ def factor_product(factors, sym_dates):
 
 
 # ============================================================================================ 7C returns
-def returns(px, sessions, price_col="adjusted_close", excluded_event_dates=None):
+def returns(px, sessions, price_col="adjusted_close", excluded_event_dates=None, exclusion_events=None):
     """Close-to-close returns per (symbol, series). A return is computed only between consecutive observed rows;
-    gap_sessions counts sessions skipped. return_status explains every non-usable return. Missing is never 0."""
+    gap_sessions counts sessions skipped. return_status explains every non-usable return. Missing is never 0.
+    Low-level function: research code must use ResearchLoader.returns(), which always passes the K1 exclusion events.
+    exclusion_events: output of return_exclusion_events(); a return is excluded when its interval (prev_date, date]
+    contains an event date of the same symbol (series '*' = every series of the symbol)."""
     s_idx = {d: i for i, d in enumerate(sessions)}
     px = px.sort_values(["symbol", "series", "date"]).copy()
     px["_i"] = px.date.map(s_idx)
@@ -247,9 +250,32 @@ def returns(px, sessions, price_col="adjusted_close", excluded_event_dates=None)
         k = px[["symbol", "date"]].merge(e, on=["symbol", "date"], how="left")["reason"].values
         hit = pd.notna(k) & (st.values == "ok")
         st[hit] = ["excluded:" + str(x) for x in k[hit]]
+    px["return_exclusions"] = ""
+    if exclusion_events is not None and len(exclusion_events):
+        hits = interval_hits(px, exclusion_events)
+        if len(hits):
+            ids = hits.groupby("_row").event_id.agg(lambda x: ";".join(sorted(set(x))))
+            iss = hits.groupby("_row").issue_id.agg(lambda x: ";".join(sorted(set(x))))
+            px.loc[ids.index, "return_exclusions"] = ids.values
+            ok = st.loc[iss.index] == "ok"
+            st.loc[iss.index[ok.values]] = ["excluded:" + v for v in iss[ok.values].values]
     px["return_status"] = st
     px.loc[st != "ok", "ret"] = np.nan
     return px.drop(columns="_i")
+
+
+def interval_hits(r, events):
+    """(return row, event) pairs where the event date lies in the return interval (prev_date, date] of the same symbol
+    and series ('*' = any series). Events whose symbol mapping is not established are never applied."""
+    ev = events[events.mapping_status != "mapping_unestablished"][["event_id", "issue_id", "symbol", "series", "event_date"]]
+    rr = pd.DataFrame({"_row": r.index, "symbol": r.symbol.values, "rseries": r.series.values, "date": r.date.values,
+                       "prev_date": r.prev_date.values})
+    rr = rr[rr.symbol.isin(set(ev.symbol)) & rr.prev_date.notna()]
+    if rr.empty:
+        return rr.assign(event_id=[], issue_id=[], event_date=[])
+    m = rr.merge(ev, on="symbol")
+    m = m[((m.series == "*") | (m.series == m.rseries)) & (m.prev_date < m.event_date) & (m.event_date <= m.date)]
+    return m
 
 
 def multi_session_return(r, symbol, series, start, end):
@@ -307,3 +333,126 @@ def eligibility_spells(fut_dates, sessions, max_gap=0):
     sp["announcement_date"] = None
     sp["available_for_signal_from"] = sp.first_session
     return sp
+
+
+# ============================================================================================ 7C K1 return exclusions
+K1_RULE_VERSION = "K1-1"
+# (issue, factor-table status pattern, reason) -- the selectors are the register's own selectors for these issues
+K1_FACTOR_ISSUES = (
+    ("OI-CA-002", r"^not_applied:held_pending_review", "held_event"),
+    ("OI-CA-003", r"^not_applied:boundary_inconsistent", "boundary_rejected_event"),
+    ("OI-CA-004", r"^not_applied:unparsed:(?:no_stage1_ratio_in_text|fv_change_values_not_found|spl_abbreviation_without_face_values)",
+     "unparsed_event"),
+)
+K1_RULE = ("A daily close-to-close return is excluded when its interval (previous observation, this observation] contains the "
+           "event date for the same symbol. Factor-table events (held, boundary-rejected, unparsed) apply to every EQ/BE/BZ series "
+           "of the event symbol and of symbols linked to it by approved continuity (apply_symbols); event date = ex_session, or "
+           "ex_date where no ex_session exists. Candidate unrecorded events (OI-CA-009) apply only to the registered symbol and "
+           "series; event date = the candidate date. Multi-session returns are unusable when any component is excluded. "
+           "Prices are never changed or removed.")
+
+
+def linked_root(continuity):
+    """Root symbol per approved continuity chain (status linked:*). Ambiguous pairs are never joined."""
+    parent = {}
+
+    def find(x):
+        parent.setdefault(x, x)
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+    if continuity is not None and len(continuity):
+        for r in continuity[continuity.status.str.startswith("linked")].itertuples():
+            a, b = find(r.old_symbol), find(r.new_symbol)
+            if a != b:
+                parent[max(a, b)] = min(a, b)
+    return find
+
+
+def return_exclusion_events(factors, candidates, continuity, factors_sha=None, candidates_sha=None,
+                            factors_path="repair/06c/adjustment_factors.csv",
+                            candidates_path="repair/06c/candidate_unrecorded_corporate_actions.csv"):
+    """K1 event list (one row per event x affected symbol). Deterministic: sorted, ids built from content."""
+    root = linked_root(continuity)
+    rows = []
+    for issue, pat, why in K1_FACTOR_ISSUES:
+        sub = factors[factors.status.astype(str).str.contains(pat, regex=True)]
+        for r in sub.to_dict("records"):
+            exs = str(r.get("ex_session") or "")
+            ev_date = exs or str(r["ex_date"])
+            syms = [x for x in str(r.get("apply_symbols") or r["symbol"]).split("|") if x]
+            for sym in sorted(set(syms) | {r["symbol"]}):
+                if sym == r["symbol"]:
+                    ms = "event_symbol"
+                elif root(sym) == root(r["symbol"]):
+                    ms = "linked_by_approved_continuity"
+                else:
+                    ms = "mapping_unestablished"
+                subj = str(r.get("nse_subject") or "").strip()
+                rows.append({"issue_id": issue, "event_symbol": r["symbol"], "symbol": sym, "series": "*", "event_date": ev_date,
+                             "event_date_basis": "ex_session" if exs else "ex_date (no ex_session recorded)",
+                             "exclusion_reason": f"{why}:{r['status']}", "classification": "nse_recorded_event_not_applied",
+                             "mapping_status": ms,
+                             "source_evidence": f"{factors_path}: {r['symbol']} ex_date {r['ex_date']} '{subj}' status {r['status']}",
+                             "source_file": factors_path, "source_hash": factors_sha})
+    if candidates is not None and len(candidates):
+        for r in candidates.to_dict("records"):
+            rows.append({"issue_id": "OI-CA-009", "event_symbol": r["symbol"], "symbol": r["symbol"], "series": r["series"],
+                         "event_date": str(r["date"])[:10], "event_date_basis": "candidate date (session of the ratio-like close)",
+                         "exclusion_reason": f"candidate_unrecorded_ca:{r.get('pattern', '')}|{r.get('outcome', '')}",
+                         "classification": "candidate_unresolved_not_a_confirmed_corporate_action", "mapping_status": "event_symbol",
+                         "source_evidence": f"{candidates_path}: {r['symbol']} {r['series']} {str(r['date'])[:10]} {r.get('pattern', '')}",
+                         "source_file": candidates_path, "source_hash": candidates_sha})
+    cols = ["event_id", "issue_id", "event_symbol", "symbol", "series", "event_date", "event_date_basis", "exclusion_reason",
+            "classification", "mapping_status", "source_evidence", "source_file", "source_hash", "exclusion_rule_version"]
+    ev = pd.DataFrame(rows, columns=[c for c in cols if c not in ("event_id", "exclusion_rule_version")])
+    ev["event_id"] = ("K1:" + ev.issue_id + ":" + ev.event_symbol + ":" + ev.event_date + ":" + ev.symbol + ":" + ev.series.str.replace("*", "ALL", regex=False))
+    ev["exclusion_rule_version"] = K1_RULE_VERSION
+    ev = ev.drop_duplicates("event_id").sort_values(["issue_id", "event_date", "event_symbol", "symbol", "series"]).reset_index(drop=True)
+    return ev[cols]
+
+
+def return_exclusion_table(events, obs, sessions, security_ids=None):
+    """Full-history K1 table: for each event and each affected symbol-series, the daily return whose interval contains
+    the event. obs: date, symbol, series (the rows research returns are computed from). Every event appears at least
+    once; an event with no spanning return is listed with applies=False and the reason."""
+    s_idx = {d: i for i, d in enumerate(sessions)}
+    o = obs[obs.symbol.isin(set(events.symbol))].sort_values(["symbol", "series", "date"])
+    dates = {k: g.date.values for k, g in o.groupby(["symbol", "series"])}
+    by_sym = {}
+    for (sy, se) in dates:
+        by_sym.setdefault(sy, []).append(se)
+    out = []
+    for e in events.to_dict("records"):
+        sers = sorted(by_sym.get(e["symbol"], [])) if e["series"] == "*" else [e["series"]]
+        hit = False
+        for se in sers:
+            d = dates.get((e["symbol"], se))
+            if d is None:
+                continue
+            i = int(np.searchsorted(d, e["event_date"], side="left"))   # first obs >= event date
+            if i == 0 or i >= len(d):
+                continue
+            prev, end = str(d[i - 1]), str(d[i])
+            ok = e["mapping_status"] != "mapping_unestablished"
+            out.append({**e, "series_matched": se, "previous_observation_date": prev, "return_end_date": end,
+                        "gap_sessions": (s_idx[end] - s_idx[prev] - 1) if prev in s_idx and end in s_idx else None,
+                        "applies": ok, "not_applied_reason": None if ok else "mapping_unestablished: symbol not linked to the event symbol by approved continuity"})
+            hit = True
+        if not hit:
+            have = by_sym.get(e["symbol"])
+            why = ("no CM observation for this symbol" if not have else
+                   "no return interval contains the event (no observation before it, or none on/after it)")
+            out.append({**e, "series_matched": None, "previous_observation_date": None, "return_end_date": None, "gap_sessions": None,
+                        "applies": False, "not_applied_reason": why})
+    t = pd.DataFrame(out)
+    t["series"] = np.where(t.series_matched.notna(), t.series_matched, t.series)
+    t["exclusion_id"] = np.where(t.return_end_date.notna(),
+                                 "RX:" + t.issue_id + ":" + t.symbol + ":" + t.series.astype(str) + ":" + t.return_end_date.fillna("") + ":" + t.event_date,
+                                 "RX:" + t.issue_id + ":" + t.symbol + ":" + t.series.astype(str) + ":none:" + t.event_date)
+    t["security_id"] = t.symbol.map(security_ids) if security_ids is not None else None
+    cols = ["exclusion_id", "event_id", "issue_id", "symbol", "security_id", "series", "event_symbol", "event_date", "event_date_basis",
+            "previous_observation_date", "return_end_date", "gap_sessions", "applies", "not_applied_reason", "exclusion_reason",
+            "classification", "mapping_status", "source_evidence", "source_file", "source_hash", "exclusion_rule_version"]
+    return t[cols].sort_values(["issue_id", "event_date", "symbol", "series"]).reset_index(drop=True)

@@ -32,6 +32,9 @@ IDXL = "index_level_research"
 OTHER = "other_datasets"
 
 N7 = "2026-12-10"   # created in Phase 7 (new item)
+REGISTER_VERSION = "7-1.1"
+REGISTER_UPDATED = "2026-12-10"   # updated_at for every item of this register version (deterministic; date, not build time)
+K1 = "Enforced from 7-1.1 by ResearchLoader.returns() (rule K1-1): "
 
 ITEMS = [
     # ------------------------------------------------------------------ corporate actions
@@ -56,10 +59,10 @@ ITEMS = [
          sel=[dict(file=C6 + "adjustment_factors.csv", where={"status": "~^not_applied:held_pending_review"}, date="ex_date", symbol="symbol")],
          expect=1, current_status="UNDER_REVIEW", materiality="MEDIUM",
          materiality_reason="One event, but adjusted SESAGOA/VEDL prices before 2008-08-08 are not comparable with later prices until it is decided.",
-         affected_research_types=[XS, TS, EV], required_loader_action="FLAG_ROWS;WARN",
-         exclusion_policy="Adjusted returns of SESAGOA/VEDL spanning 2008-08-08 are excluded (no return across a held event).",
-         resolution_criteria="Nirmal decides apply or keep unapplied; if applied, new adjustment version with impact report.",
-         resolution_evidence=None, reviewed_by=None, review_date=None, created_at="2026-12-10"),
+         affected_research_types=[XS, TS, EV], required_loader_action="FLAG_ROWS;WARN;EXCLUDE_RETURNS",
+         exclusion_policy=K1 + "every daily return of SESAGOA, SSLT or VEDL (all EQ/BE/BZ series) whose interval contains the 2008-08-08 ex-session is excluded; prices kept.",
+         resolution_criteria="Apply only if the exact equity ratio and SESAGOA-VEDL continuity are independently established; then a new adjustment version with impact report.",
+         resolution_evidence=None, reviewed_by="Nirmal (7-1 remediation: keep held and unapplied)", review_date="2026-12-10", created_at="2026-12-10"),
 
     dict(issue_id="OI-CA-003", legacy=["P6C-factor_not_applied"], phase_origin="6C", dataset="corporate_actions",
          issue_category="corporate_action_factor_rejected",
@@ -70,20 +73,20 @@ ITEMS = [
          expect=24, current_status="OPEN", materiality="HIGH",
          materiality_reason="A real split or bonus left unapplied puts a false jump into the adjusted series; a wrong one applied would create one. Either way returns across these ex-dates are unreliable.",
          affected_research_types=[XS, TS, EV], required_loader_action="FLAG_ROWS;EXCLUDE_RETURNS",
-         exclusion_policy="Returns of the affected symbols that span the ex-date are excluded and listed in the exclusion manifest. Prices are kept.",
+         exclusion_policy=K1 + "every daily return of the event symbol and its approved-continuity symbols (all EQ/BE/BZ series) whose interval contains the ex-session is excluded and listed in the exclusion manifest. Prices are kept.",
          resolution_criteria="Per-event evidence (NSE circular, second price source) explaining the ex-date move; any change is a new adjustment version. The 35% threshold is not relaxed.",
          resolution_evidence=None, reviewed_by="Nirmal (6C parser review)", review_date="2026-12-10", created_at="2026-12-10"),
 
     dict(issue_id="OI-CA-004", legacy=["P6C-factor_not_applied"], phase_origin="6C", dataset="corporate_actions",
          issue_category="corporate_action_unparsed",
-         description="Stage 1 records whose NSE text gives no usable ratio: no ratio in text, face-value change values not found, and SUNTV 2007 'Spl' without face values (kept rejected per reviewer).",
+         description="Stage 1 records whose NSE text gives no usable ratio: no ratio in text, face-value change values not found, and SUNTV 2007 'Spl' without face values (kept rejected per reviewer). Found in 7-1.1: MANAPPURAM 2011-06-09 reads 'Bonus Shares In The Ratio Of 1:1', which looks like a parseable equity bonus that parser v2 missed; not changed here (6C-2 frozen), needs a reviewed parser version.",
          root_cause="NSE subject text incomplete or ambiguous.",
          affected_fields="adjusted_open;adjusted_high;adjusted_low;adjusted_close",
          sel=[dict(file=C6 + "adjustment_factors.csv", where={"status": "~^not_applied:unparsed:(no_stage1_ratio_in_text|fv_change_values_not_found|spl_abbreviation_without_face_values)"}, date="ex_date", symbol="symbol")],
          expect=7, current_status="OPEN", materiality="MEDIUM",
          materiality_reason="Seven events; adjusted returns across each ex-date may contain an unadjusted jump.",
          affected_research_types=[XS, TS, EV], required_loader_action="FLAG_ROWS;EXCLUDE_RETURNS",
-         exclusion_policy="Returns spanning the ex-date are excluded for the symbol.",
+         exclusion_policy=K1 + "every daily return of the event symbol and its approved-continuity symbols (all EQ/BE/BZ series) whose interval contains the ex-date is excluded and listed. Prices are kept.",
          resolution_criteria="An NSE document giving the ratio; applied only through a new adjustment version.",
          resolution_evidence=None, reviewed_by="Nirmal (6C parser review)", review_date="2026-12-10", created_at="2026-12-10"),
 
@@ -146,7 +149,7 @@ ITEMS = [
          expect=412, current_status="OPEN", materiality="HIGH",
          materiality_reason="Each could be an unadjusted split in the adjusted series, producing a false large negative return.",
          affected_research_types=[XS, TS, EV], required_loader_action="FLAG_ROWS;EXCLUDE_RETURNS",
-         exclusion_policy="Close-to-close returns ending on a candidate date are excluded for that symbol and listed.",
+         exclusion_policy=K1 + "the daily return of the registered symbol and series whose interval contains the candidate date is excluded and listed. Candidates stay unresolved; they are not treated as corporate actions and no factor is applied.",
          resolution_criteria="NSE or company evidence per event; then a new adjustment version.",
          resolution_evidence=None, reviewed_by="Nirmal (6C review)", review_date="2026-12-10", created_at="2026-12-09"),
 
@@ -705,13 +708,13 @@ ITEMS = [
          reviewed_by=None, review_date=None, created_at=N7),
 
     dict(issue_id="OI-PL-002", legacy=[], phase_origin="7", dataset="all", issue_category="quarantine_application",
-         description="Quarantine is applied differently by dataset: clean files (F&O, delivery), logs only (CM), exclusion rule file (index), field-level (participant). The L1 files (fo_unified, delivery_unified, cm_unified, reference) still contain quarantined rows.",
+         description="Quarantine is applied differently by dataset: clean files (F&O, delivery), logs only (CM), exclusion rule file (index), field-level (participant). The L1 files (fo_unified, delivery_unified, cm_unified, reference) still contain quarantined rows. Residual risk (7-1.1): anyone with HF read access can read L1 files directly; the loader, CI path checks and official-run lineage reduce but cannot prevent this, because one HF token reads the whole dataset.",
          root_cause="Each phase chose the form that fit its data.", affected_fields="all",
          current_status="OPEN", materiality="CRITICAL",
          materiality_reason="A study reading an L1 file directly would include every quarantined record silently.",
          affected_research_types=[ALL], required_loader_action="FAIL_CLOSED_CHECK;EXCLUDE_ROWS",
          exclusion_policy="Research access only through the loader, which applies every quarantine from its log and refuses L1 files for research.",
-         resolution_criteria="7A loader applies all quarantine forms and the 7G tests prove rows in = rows out + excluded per dataset.", resolution_evidence=None,
+         resolution_criteria="7A loader applies all quarantine forms and the 7G tests prove rows in = rows out + excluded per dataset; and research reads are technically confined to the approved layer (separate HF repo or token scope for research outputs), or the residual risk is formally accepted by the reviewer.", resolution_evidence=None,
          reviewed_by=None, review_date=None, created_at=N7),
 
     dict(issue_id="OI-PL-003", legacy=[], phase_origin="2", dataset="all", issue_category="session_coverage",
@@ -730,4 +733,13 @@ ITEMS = [
          materiality_reason="Regressions between phases would go unnoticed.", affected_research_types=[ALL], required_loader_action="NONE",
          exclusion_policy="None.", resolution_criteria="Phase 7G tests run in CI and pass.", resolution_evidence=None,
          reviewed_by=None, review_date=None, created_at=N7),
+    dict(issue_id="OI-PL-005", legacy=[], phase_origin="7", dataset="cm_adjusted", issue_category="restriction_enforcement",
+         description="In research version 7-1 the restriction engine told users that returns crossing held, boundary-rejected, unparsed and candidate-unrecorded corporate-action dates were excluded (OI-CA-002/003/004/009), but the loader did not apply or list those exclusions (risk K1 in the 7-1 report).",
+         root_cause="pit.returns accepted an optional exclusion list that no standard path supplied.", affected_fields="returns",
+         current_status="OPEN", materiality="HIGH",
+         materiality_reason="Adjusted-return studies on 7-1 would include returns across unadjusted corporate actions while the run record said they were excluded.",
+         affected_research_types=[XS, TS, EV], required_loader_action="NONE",
+         exclusion_policy="Use research version 7-1.1 or later for returns; 7-1 is kept unchanged for reproducibility only.",
+         resolution_criteria="7-1.1 K1 tests (synthetic and real data) pass, the engine and returned data agree, return exclusions are in the run and exclusion manifests, and the reviewer accepts the evidence.",
+         resolution_evidence=None, reviewed_by=None, review_date=None, created_at=N7),
 ]

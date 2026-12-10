@@ -101,8 +101,13 @@ class ResearchLoader:
         if w not in self.warnings:
             self.warnings.append(w)
 
-    def exclude(self, dataset, reason, issue_id, rows, keys=None):
-        self.exclusions.append({"dataset": dataset, "reason": reason, "issue_id": issue_id, "rows": int(rows),
+    OPERATIONS = ("source_row_exclusion", "price_row_quarantine", "field_nullification", "return_exclusion",
+                  "multi_session_return_exclusion", "research_window_restriction")
+
+    def exclude(self, dataset, reason, issue_id, rows, keys=None, operation=None):
+        if operation not in self.OPERATIONS:
+            raise ValueError(f"exclusion operation must be one of {self.OPERATIONS}")
+        self.exclusions.append({"operation": operation, "dataset": dataset, "reason": reason, "issue_id": issue_id, "rows": int(rows),
                                 "keys": keys if keys is not None and len(keys) <= 50 else None})
 
     def require(self, restriction, issue_id, msg):
@@ -113,6 +118,10 @@ class ResearchLoader:
             if asdict(o) not in self.used_overrides:
                 self.used_overrides.append(asdict(o))
             self.warn(issue_id, f"restriction acknowledged by override: {msg}", operator=o.operator)
+            rec = {"operation": "research_window_restriction", "dataset": "request", "reason": f"acknowledged:{msg}", "issue_id": issue_id,
+                   "rows": 0, "keys": None, "operator": o.operator}
+            if rec not in self.exclusions:
+                self.exclusions.append(rec)
             return
         raise Restricted(f"{issue_id}: {msg} (needs an override with reason and operator)", issue_id=issue_id)
 
@@ -131,9 +140,10 @@ class ResearchLoader:
         if path in self.files_read:
             return self.files_read[path]
         try:
-            local = self.fetch(path, self.revision)
+            rev = meta.get("revision", self.revision)
+            local = self.fetch(path, rev)
         except Exception as e:
-            raise MissingSource(f"{path} could not be fetched at {self.revision}: {type(e).__name__}", path=path)
+            raise MissingSource(f"{path} could not be fetched at {meta.get('revision', self.revision)}: {type(e).__name__}", path=path)
         if not local or not os.path.exists(local):
             raise MissingSource(f"{path} missing locally", path=path)
         got = sha256(local)
@@ -195,7 +205,7 @@ class ResearchLoader:
         df["date"] = dstr(df["date"])
         after = df["date"] > self.cutoff
         if after.any():
-            self.exclude(ds, "after_research_cutoff", "OI-PL-001", after.sum())
+            self.exclude(ds, "after_research_cutoff", "OI-PL-001", after.sum(), operation="research_window_restriction")
             df = df[~after]
         return df[columns] if columns else df
 
@@ -241,6 +251,7 @@ class ResearchLoader:
             if not self._check("cm_adjusted_raw_equals_cm_unified", same, year=y):
                 raise StaleDerived(f"cm_adjusted {y} raw columns differ from cm_unified")
             out.append(a)
+            self._cache.setdefault("sessions", set()).update(a.date.unique())
         df = pd.concat(out, ignore_index=True) if out else pd.DataFrame()
         df = df[(df.date >= start) & (df.date <= end)]
         if series:
@@ -267,7 +278,7 @@ class ResearchLoader:
         for qq, reason, iid in ((q, "quarantine:unresolved_one_day_spike", "OI-CM-004"), (r, "quarantine:unresolved_cm_ohlc", "OI-CM-005")):
             k = df.merge(qq.drop_duplicates(), on=["date", "symbol", "series"], how="left", indicator=True)["_merge"].eq("both").values
             if k.any():
-                self.exclude("cm", reason, iid, k.sum(), df.loc[k, ["date", "symbol", "series"]].astype(str).agg("|".join, axis=1).tolist())
+                self.exclude("cm", reason, iid, k.sum(), df.loc[k, ["date", "symbol", "series"]].astype(str).agg("|".join, axis=1).tolist(), operation="price_row_quarantine")
                 df = df[~k]
         return df
 
@@ -290,6 +301,75 @@ class ResearchLoader:
         st[df.date < "2005-01-01"] = "incomplete_pre_2005"
         df["adjustment_coverage_status"] = st
         return df
+
+    # -------------------------------------------------------------- returns (7C + K1): the standard research return path
+    def return_exclusion_events(self):
+        """K1 events from the locked factor table, candidate list and continuity table (hash-checked by table())."""
+        if "k1_events" not in self._cache:
+            from . import pit
+            fpath, cpath = C.REFERENCE_FILES["adjustment_factors"], C.REFERENCE_FILES["candidate_unrecorded_ca"]
+            fa, cand, cont = self.table("adjustment_factors"), self.table("candidate_unrecorded_ca"), self.table("symbol_continuity")
+            self._cache["k1_events"] = pit.return_exclusion_events(fa, cand, cont, self.lock["files"][fpath]["sha256"],
+                                                                   self.lock["files"][cpath]["sha256"], fpath, cpath)
+        return self._cache["k1_events"]
+
+    def returns(self, start=None, end=None, series=C.DEFAULT_SERIES, symbols=None, price_col="adjusted_close", universe=None):
+        """Close-to-close returns with every K1 exclusion applied (no opt-out). universe: optional set of (date, symbol)
+        pairs; rows outside it are dropped before returns are computed (e.g. index members on each date). Prices in the
+        output are exactly the loader's cm() values. Every applied and every not-applicable exclusion goes to the manifest."""
+        from . import pit
+        if price_col not in ("adjusted_close", "raw_close"):
+            raise Unenforceable(f"returns on {price_col} are not supported")
+        px = self.cm(start, end, series=series, symbols=symbols)
+        if universe is not None:
+            keep = [(d, s) in universe for d, s in zip(px.date, px.symbol)]
+            px = px[keep]
+        sessions = sorted(self._cache.get("sessions", set()))
+        ev = self.return_exclusion_events()
+        r = pit.returns(px, sessions, price_col=price_col, exclusion_events=ev)
+        hits = pit.interval_hits(r, ev)
+        log = []
+        if len(hits):
+            for h in hits.sort_values(["event_id", "_row"]).to_dict("records"):
+                rr = r.loc[h["_row"]]
+                log.append({"event_id": h["event_id"], "issue_id": h["issue_id"], "symbol": rr.symbol, "series": rr.series,
+                            "event_date": h["event_date"], "previous_observation_date": rr.prev_date, "return_end_date": rr.date,
+                            "status": "applied", "return_status": rr.return_status})
+        # events inside the window for requested symbols that no returned interval contains, or whose mapping is unknown
+        lo, hi = (r.date.min(), r.date.max()) if len(r) else (None, None)
+        if lo is not None:
+            cand = ev[(ev.event_date > lo) & (ev.event_date <= hi) & ev.symbol.isin(set(r.symbol))]
+            applied = {x["event_id"] for x in log}
+            for e in cand.itertuples():
+                if e.event_id in applied:
+                    continue
+                why = ("mapping_unestablished" if e.mapping_status == "mapping_unestablished"
+                       else "no_returned_interval_contains_event (first observation in window, series not requested, or no row)")
+                log.append({"event_id": e.event_id, "issue_id": e.issue_id, "symbol": e.symbol, "series": e.series, "event_date": e.event_date,
+                            "previous_observation_date": None, "return_end_date": None, "status": "not_applied", "reason": why})
+                if e.mapping_status == "mapping_unestablished":
+                    self.warn(e.issue_id, f"exclusion for {e.symbol} not applied: symbol mapping to {e.event_symbol} not established", event_id=e.event_id)
+        for iss in sorted({x["issue_id"] for x in log if x["status"] == "applied"}):
+            k = [f"{x['symbol']}|{x['series']}|{x['previous_observation_date']}..{x['return_end_date']}" for x in log
+                 if x["status"] == "applied" and x["issue_id"] == iss]
+            self.exclude("cm", f"return_excluded:{iss}", iss, len(set(k)), sorted(set(k)), operation="return_exclusion")
+        self.return_exclusion_log = getattr(self, "return_exclusion_log", []) + log
+        self.warn("K1", pit.K1_RULE, rule_version=pit.K1_RULE_VERSION)
+        return r
+
+    def multi_session_return(self, r, symbol, series, start, end):
+        """Compounded return over (start, end] from loader.returns() output. (None, reason) unless every component is usable;
+        an exclusion caused by K1 is recorded in the manifest."""
+        from . import pit
+        w = r[(r.symbol == symbol) & (r.series == series) & (r.date > start) & (r.date <= end)]
+        v = pit.multi_session_return(r, symbol, series, start, end)
+        if v is not None:
+            return v, "ok"
+        bad = sorted(set(w.return_status) - {"ok"}) if len(w) else ["no_rows"]
+        if any(b.startswith("excluded:") for b in bad):
+            self.exclude("cm", "multi_session_component_excluded", ";".join(b for b in bad if b.startswith("excluded:")), 1,
+                         [f"{symbol}|{series}|{start}..{end}"], operation="multi_session_return_exclusion")
+        return None, ";".join(bad)
 
     # -------------------------------------------------------------- other datasets
     def fo(self, start=None, end=None, instruments=None, symbols=None, columns=None):
@@ -315,7 +395,7 @@ class ResearchLoader:
         if bad.any():
             df["deliverable_pct_published"] = df["deliverable_pct"]
             df.loc[bad, "deliverable_pct"] = None
-            self.exclude("delivery", "field_nulled:unresolved_percentage_mismatch", "OI-DL-003", bad.sum())
+            self.exclude("delivery", "field_nulled:unresolved_percentage_mismatch", "OI-DL-003", bad.sum(), operation="field_nullification")
         return df
 
     def participant(self, start=None, end=None):
@@ -331,13 +411,13 @@ class ResearchLoader:
                 n = int(m.sum())
                 df = df[~m]
                 if n:
-                    self.exclude("participant", r.label, "OI-PT-001", n)
+                    self.exclude("participant", r.label, "OI-PT-001", n, operation="source_row_exclusion")
             else:
                 mm = m & (df.client_type.str.lower() == r.client_type.lower())
                 for f in r.quarantined_fields.split("|"):
                     if f in df.columns and mm.any():
                         df.loc[mm, f] = None
-                        self.exclude("participant", f"field_nulled:{r.label}:{f}", "OI-PT-001", mm.sum())
+                        self.exclude("participant", f"field_nulled:{r.label}:{f}", "OI-PT-001", mm.sum(), operation="field_nullification")
         return df
 
     def index(self, name, start=None, end=None):
@@ -350,7 +430,7 @@ class ResearchLoader:
         drop = {int(x) for x in ex[ex.path == path].raw_line}
         keep = [ln for i, ln in enumerate(lines, 1) if i not in drop]
         if drop:
-            self.exclude("index_history", "quarantine:index_history_scale_inconsistency", "OI-IDV-001", len(drop))
+            self.exclude("index_history", "quarantine:index_history_scale_inconsistency", "OI-IDV-001", len(drop), operation="source_row_exclusion")
         df = pd.read_csv(io.StringIO("\n".join(keep)), dtype={"date": str})
         meta = self.lock["files"][path]
         if not self._check("schema_columns", list(df.columns) == list(meta["schema"]), path=path):
@@ -376,5 +456,8 @@ class ResearchLoader:
             "files_read": {p: self.lock["files"][p]["sha256"] for p in sorted(self.files_read)},
             "checks_run": len(self.checks), "checks_failed": [c for c in self.checks if not c["passed"]],
             "warnings": self.warnings, "exclusions": self.exclusions, "overrides": self.used_overrides,
+            "exclusions_by_operation": {op: sum(e["rows"] for e in self.exclusions if e["operation"] == op) for op in self.OPERATIONS},
+            "return_exclusion_log": getattr(self, "return_exclusion_log", []),
+            "file_revisions": {p: self.lock["files"][p].get("revision", self.revision) for p in sorted(self.files_read)},
             "created_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         }

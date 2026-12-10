@@ -14,7 +14,7 @@ env:
 jobs:
   task:
     runs-on: ubuntu-latest
-    timeout-minutes: 180
+    timeout-minutes: 300
     strategy:
       fail-fast: false
       max-parallel: 1
@@ -22,8 +22,11 @@ jobs:
         task: ${{ fromJSON(inputs.tasks) }}
     steps:
       - uses: actions/checkout@v4
+        with: {fetch-depth: 0}
       - uses: actions/setup-python@v5
         with: {python-version: '3.12'}
       - run: pip install -r requirements.txt pyarrow==18.1.0 pytest==8.3.4
       - run: python -m pytest -q tests
+      - if: matrix.task == 'indep7'
+        run: sudo apt-get install -y -q poppler-utils
       - run: python repair_7.py ${{ matrix.task }}

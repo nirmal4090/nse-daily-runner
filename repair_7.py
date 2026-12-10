@@ -13,7 +13,8 @@ from huggingface_hub import hf_hub_download, CommitOperationAdd
 import hf_sync
 from repair_fo import retry
 
-RESEARCH_VERSION = "7-1"
+RESEARCH_VERSION = "7-1.1"
+BASE_VERSION = "7-1"
 HFOUT = f"research/{RESEARCH_VERSION}"
 OUT = "r7"
 STATUSES = {"OPEN", "UNDER_REVIEW", "ACCEPTED_LIMITATION", "RESOLVED", "RESEARCH_BLOCKED", "SUPERSEDED"}
@@ -34,9 +35,13 @@ def sha(p):
     return h.hexdigest()
 
 
+EVIDENCE_REV = {"rev": None}   # 7-1.1: register evidence is read at the base lock's HF revision (reproducible)
+
+
 def get(path, cache={}):
     if path not in cache:
-        cache[path] = retry(hf_hub_download, hf_sync.repo_id(), path, repo_type="dataset", token=hf_sync.api.token, cache_dir="/tmp/r7")
+        cache[path] = retry(hf_hub_download, hf_sync.repo_id(), path, repo_type="dataset", token=hf_sync.api.token, cache_dir="/tmp/r7",
+                            revision=EVIDENCE_REV["rev"])
     return cache[path]
 
 
@@ -142,8 +147,9 @@ def write_register(rows, path):
 
 def open_items():
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-    from research.open_items_spec import ITEMS
-    now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    from research.open_items_spec import ITEMS, REGISTER_UPDATED
+    now = REGISTER_UPDATED          # deterministic: the register version's date, not the build time
+    EVIDENCE_REV["rev"] = load_lock(BASE_VERSION)["hf_revision"]
     ids = [i["issue_id"] for i in ITEMS]
     assert len(ids) == len(set(ids)), "duplicate issue_id"
     for i in ITEMS:
@@ -175,7 +181,7 @@ def open_items():
     pd.DataFrame(p2rows).to_csv(f"{OUT}/open_items/reconciliation_phase2_checks.csv", index=False)
     df = pd.DataFrame(rows)
     summ = {
-        "research_version": RESEARCH_VERSION, "built_utc": now, "runner_commit": os.environ.get("GITHUB_SHA", ""),
+        "research_version": RESEARCH_VERSION, "register_updated": now, "built_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "runner_commit": os.environ.get("GITHUB_SHA", ""),
         "items": len(rows),
         "by_status": dict(Counter(df.current_status)), "by_materiality": dict(Counter(df.materiality)),
         "by_dataset": dict(Counter(df.dataset)),
@@ -276,9 +282,46 @@ def pin():
         sys.exit(1)
 
 
-def load_lock():
-    p = retry(hf_hub_download, hf_sync.repo_id(), f"{HFOUT}/manifests/input_lock.json", repo_type="dataset", token=hf_sync.api.token, cache_dir="/tmp/r7l", force_download=True)
+def load_lock(version=None):
+    p = retry(hf_hub_download, hf_sync.repo_id(), f"research/{version or RESEARCH_VERSION}/manifests/input_lock.json", repo_type="dataset",
+              token=hf_sync.api.token, cache_dir="/tmp/r7l", force_download=True)
     return json.load(open(p))
+
+
+def pin_derived():
+    """7-1.1 input lock = the 7-1 lock unchanged (same HF revision, cutoff, files, hashes) plus the 7-1.1 register, which is
+    pinned at the revision where it was committed (per-file `revision`). No market-data input changes."""
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    from research import config as C
+    from research import lockfile as LF
+    base = load_lock(BASE_VERSION)
+    body = json.dumps({k: v for k, v in base.items() if k != "lock_sha256"}, indent=1, sort_keys=True)
+    assert base["lock_sha256"] == hashlib.sha256(body.encode()).hexdigest(), "base lock seal broken"
+    api, rid = hf_sync.api, hf_sync.repo_id()
+    p = C.REFERENCE_FILES["open_items"]
+    info = api.get_paths_info(rid, [p], repo_type="dataset", expand=True)
+    rev = info[0].last_commit.oid
+    d = LF.describe_csv(_fetcher(rev)(p), "date")
+    d.update(dataset="reference", name="open_items", revision=rev)
+    lock = {k: v for k, v in base.items() if k not in ("lock_sha256",)}
+    lock["files"] = dict(base["files"])
+    lock["files"][p] = d
+    lock.update(research_version=C.RESEARCH_VERSION, base_research_version=BASE_VERSION, base_lock_sha256=base["lock_sha256"],
+                runner_commit=os.environ.get("GITHUB_SHA", ""), created_utc=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                derivation="7-1 lock unchanged + 7-1.1 open-items register at its own revision")
+    changed = [k for k in base["files"] if base["files"][k] != lock["files"][k]]
+    problems = list(base.get("problems", []))
+    if changed:
+        problems.append(f"base entries changed: {changed}")
+    lock["problems"] = problems
+    lock["lock_sha256"] = hashlib.sha256(json.dumps(lock, indent=1, sort_keys=True).encode()).hexdigest()
+    os.makedirs(f"{OUT}/manifests", exist_ok=True)
+    json.dump(lock, open(f"{OUT}/manifests/input_lock.json", "w"), indent=1, sort_keys=True)
+    _commit([f"{OUT}/manifests/input_lock.json"], f"phase 7 ({C.RESEARCH_VERSION}): input lock derived from 7-1 lock {base['lock_sha256'][:12]}")
+    print(json.dumps({"files": len(lock["files"]), "base_files": len(base["files"]), "base_entries_changed": len(changed),
+                      "register_revision": rev[:12], "problems": len(problems)}))
+    if problems:
+        sys.exit(1)
 
 
 BUILD_ACK = "Reference build covers the full history; the pre-2005 corporate-action limitation is labelled on every affected row (OI-CA-001)"
@@ -394,6 +437,19 @@ def build():
                     "current_list_use_for_past": "never"})
     files.append(_write(pd.DataFrame(cov), "membership/index_coverage_matrix.csv"))
 
+    # ---------------- 7C K1 return-level exclusion table (full history; the loader applies the same rule on every returns() call)
+    obs_q = obs[[(d, sy, se) not in quarantined for d, sy, se in zip(obs.date, obs.symbol, obs.series)]][["date", "symbol", "series"]]
+    k1ev = ld.return_exclusion_events()
+    k1 = pit.return_exclusion_table(k1ev, obs_q, sessions, dict(zip(sm.symbol, sm.security_id)))
+    files.append(_write(k1, "returns/return_exclusions.csv"))
+    rep["k1_return_exclusions"] = {"rule_version": pit.K1_RULE_VERSION, "events": len(k1ev),
+                                   "events_by_issue": {k: int(v) for k, v in k1ev.issue_id.value_counts().sort_index().items()},
+                                   "rows": len(k1), "applies": int(k1.applies.sum()),
+                                   "applies_by_issue": {k: int(v) for k, v in k1[k1.applies].issue_id.value_counts().sort_index().items()},
+                                   "not_applied_reasons": {k: int(v) for k, v in k1[~k1.applies].not_applied_reason.value_counts().items()},
+                                   "mapping_unestablished": int((k1ev.mapping_status == "mapping_unestablished").sum()),
+                                   "rule": pit.K1_RULE}
+
     # ---------------- 7D corporate-action events
     cls = ld.table("ca_classification")
     fa = ld.table("adjustment_factors")
@@ -498,7 +554,7 @@ def validate7():
           hashlib.sha256(body.encode()).hexdigest() == lock["lock_sha256"], "research/7-1/manifests/input_lock.json")
     bad = []
     for p_, m in lock["files"].items():
-        if sha(fetch(p_)) != m["sha256"]:
+        if sha(fetch(p_, m.get("revision", rev))) != m["sha256"]:   # per-file revision (7-1.1 register)
             bad.append(p_)
     t.add("L2 every locked file re-hashed", "loader", f"{len(lock['files'])} match", f"{len(lock['files']) - len(bad)} match, {len(bad)} differ", not bad, f"independent sha256 of every file at {rev[:12]}", "CRITICAL")
     tmp = "/tmp/r7tamper"
@@ -679,14 +735,153 @@ def validate7():
         got = R.evaluate(rq, oi)["outcome"]
         t.add(name, "research_query", want, got, got == want, "restriction engine", "HIGH")
 
+    # ---------------- K1: return-level exclusions on the standard loader path (real data)
+    k1 = rd("returns/return_exclusions.csv")
+    k1["applies"] = k1.applies == "True"
+    # independent count of source events with the csv module (not pit / not the loader)
+    def _csv_rows(path_):
+        lp_ = fetch(path_)
+        enc = "utf-8"
+        try:
+            open(lp_, encoding="utf-8").read()
+        except UnicodeDecodeError:
+            enc = "latin-1"
+        return list(csv.DictReader(open(lp_, encoding=enc, newline="")))
+    fac_rows = _csv_rows(C.REFERENCE_FILES["adjustment_factors"])
+    want = {"OI-CA-002": [r_ for r_ in fac_rows if r_["status"].startswith("not_applied:held_pending_review")],
+            "OI-CA-003": [r_ for r_ in fac_rows if r_["status"].startswith("not_applied:boundary_inconsistent")],
+            "OI-CA-004": [r_ for r_ in fac_rows if re.match(r"not_applied:unparsed:(no_stage1_ratio_in_text|fv_change_values_not_found|spl_abbreviation_without_face_values)", r_["status"])],
+            "OI-CA-009": _csv_rows(C.REFERENCE_FILES["candidate_unrecorded_ca"])}
+    acc = {}
+    for iss, rows_ in want.items():
+        keys = {(r_["symbol"], r_.get("ex_date", r_.get("date"))[:10]) for r_ in rows_}
+        sub = k1[k1.issue_id == iss]
+        got_ = set(zip(sub.event_symbol, sub.source_evidence.str.extract(r"(?:ex_date |\s)(\d{4}-\d{2}-\d{2})")[0]))
+        acc[iss] = (len(keys), len(keys - got_))
+    t.add("K1-00 every registered event is in the return-exclusion table", "k1", "0 missing per issue",
+          {k: f"{v[0]} events, {v[1]} missing" for k, v in acc.items()}, all(v[1] == 0 for v in acc.values()),
+          "adjustment_factors.csv and candidate file read with csv module vs returns/return_exclusions.csv", "CRITICAL")
+    ldk = L.ResearchLoader(lock, fetch, overrides=ack, run_id="validate7-k1")
+    # full agreement: every applicable table row is excluded by loader.returns() for its year, and nothing else is
+    ap = k1[k1.applies]
+    mism, checked, extra = [], 0, 0
+    for y in sorted(set(ap.return_end_date.str[:4])):
+        part = ap[ap.return_end_date.str[:4] == y]
+        syms = sorted(set(part.symbol))
+        start_ = part.previous_observation_date.min()   # long gaps: start where the earliest interval starts
+        rr = ldk.returns(start_, min(f"{y}-12-31", cutoff), symbols=syms)
+        rr = rr[rr.date.str[:4] == y]
+        hit = set(zip(rr[rr.return_exclusions != ""].symbol, rr[rr.return_exclusions != ""].series, rr[rr.return_exclusions != ""].prev_date, rr[rr.return_exclusions != ""].date))
+        tab = set(zip(part.symbol, part.series, part.previous_observation_date, part.return_end_date))
+        miss = tab - hit
+        mism += [f"missing {x}" for x in sorted(miss)]
+        extra += len(hit - tab)
+        checked += len(tab)
+    t.add("K1-01 loader applies every applicable table exclusion and no other", "k1", f"{len(ap)} applied, 0 missing, 0 extra",
+          f"{checked} checked, {len(mism)} missing, {extra} extra", checked == len(ap) and not mism and extra == 0,
+          "loader.returns() per year vs returns/return_exclusions.csv; " + "; ".join(mism[:5]), "CRITICAL")
+    def _one(iss):
+        x = ap[ap.issue_id == iss].sort_values("return_end_date")
+        return None if x.empty else x.iloc[0]
+    for code, iss, label in (("K1-02", "OI-CA-003", "boundary-rejected event excludes the affected symbol's return"),
+                             ("K1-04", "OI-CA-004", "unparsed event excludes the interval containing its ex-date"),
+                             ("K1-05", "OI-CA-002", "VEDL 2008 held event excludes the return across 2008-08-08"),
+                             ("K1-06", "OI-CA-009", "candidate unrecorded event excludes the registered symbol-series return")):
+        e = _one(iss)
+        if e is None:
+            t.add(f"{code} {label}", "k1", "an applicable event", "none applicable", False, "returns/return_exclusions.csv", "HIGH")
+            continue
+        l2 = L.ResearchLoader(lock, fetch, overrides=ack, run_id=f"validate7-{code}")
+        rr = l2.returns(e.previous_observation_date, e.return_end_date, symbols=[e.symbol])
+        row = rr[(rr.series == e.series) & (rr.date == e.return_end_date)]
+        okk = len(row) == 1 and iss in row.return_exclusions.iloc[0] and (row.return_status.iloc[0] == f"excluded:{iss}" or not row.return_status.iloc[0].startswith("ok"))
+        extra_ok = True
+        if iss == "OI-CA-002":
+            vd = ap[ap.issue_id == iss]
+            extra_ok = set(vd.symbol) <= {"SESAGOA", "SSLT", "VEDL"} and (vd.event_date == "2008-08-08").all()
+        if iss == "OI-CA-009":
+            other = rr[(rr.date == e.return_end_date) & (rr.series != e.series)]
+            extra_ok = (other.return_exclusions.str.contains("OI-CA-009") == False).all()
+        t.add(f"{code} {label}", "k1", f"excluded:{iss} on {e.symbol} {e.series} {e.previous_observation_date}..{e.return_end_date}",
+              f"{row.return_status.iloc[0] if len(row) else 'no row'} / {row.return_exclusions.iloc[0] if len(row) else ''}",
+              okk and extra_ok, e.source_evidence[:160], "HIGH")
+        if code == "K1-02":
+            # K1-03: an unrelated symbol with a return ending the same day is not excluded
+            l3 = L.ResearchLoader(lock, fetch, overrides=ack, run_id="validate7-K1-03")
+            aff = set(k1[(k1.event_date > f"{int(e.return_end_date[:4]) - 3}") & (k1.event_date <= e.return_end_date)].symbol)
+            day = l3.returns(e.previous_observation_date, e.return_end_date)
+            un = day[(day.date == e.return_end_date) & ~day.symbol.isin(aff)]
+            t.add("K1-03 the same event does not exclude unrelated symbols", "k1", "0 unrelated returns excluded on the event day",
+                  f"{int((un.return_exclusions != '').sum())} of {len(un)}", len(un) > 0 and (un.return_exclusions == "").all(), f"all symbols on {e.return_end_date}", "CRITICAL")
+            # K1-07 multi-session; K1-08 prices unchanged; K1-09 run manifest
+            v, why = l2.multi_session_return(rr, e.symbol, e.series, e.previous_observation_date, e.return_end_date)
+            t.add("K1-07 multi-session return is unusable when a component is excluded", "k1", "None, reason excluded", f"{v} / {why}",
+                  v is None and "excluded" in why, e.exclusion_id, "HIGH")
+            px = l2.cm(e.previous_observation_date, e.return_end_date, symbols=[e.symbol])
+            mm = px.merge(rr, on=["symbol", "series", "date"], suffixes=("", "_r"))
+            same_ = len(mm) == len(px) == len(rr) and all(((mm[c] == mm[c + "_r"]) | (mm[c].isna() & mm[c + "_r"].isna())).all()
+                                                          for c in ("raw_open", "raw_close", "adjusted_open", "adjusted_close"))
+            t.add("K1-08 prices remain available and unchanged", "k1", "returns() rows = cm() rows, prices equal", f"{len(rr)} vs {len(px)} rows, equal={same_}",
+                  same_, "loader.cm vs loader.returns", "CRITICAL")
+            mf = l2.manifest()
+            t.add("K1-09 exclusion appears in the run manifest", "k1", "return_exclusion and multi_session_return_exclusion recorded",
+                  {k: v for k, v in mf["exclusions_by_operation"].items() if v},
+                  mf["exclusions_by_operation"]["return_exclusion"] >= 1 and mf["exclusions_by_operation"]["multi_session_return_exclusion"] >= 1
+                  and any(x["status"] == "applied" and x["event_id"] == e.event_id for x in mf["return_exclusion_log"]), "loader.manifest()", "CRITICAL")
+    import inspect
+    t.add("K1-10 standard path has no switch to turn exclusions off", "k1", "no exclusion parameter on ResearchLoader.returns",
+          list(inspect.signature(L.ResearchLoader.returns).parameters), not any("exclu" in p_ for p_ in inspect.signature(L.ResearchLoader.returns).parameters),
+          "research/loader.py", "HIGH")
+
+    # Q1 again on the standard path; before/after per row
+    lq = L.ResearchLoader(lock, fetch, overrides=ack, run_id="validate7-Q1b")
+    members = sorted(set(dm[(dm.date >= "2010-01-01") & (dm.date <= "2015-12-31")].symbol))
+    new = lq.returns("2010-01-01", "2015-12-31", series=("EQ",), symbols=members, universe=mem_pairs)
+    oldr = r_.copy()
+    k_ = ["symbol", "series", "date"]
+    ba = oldr[k_ + ["prev_date", "ret", "return_status"]].merge(new[k_ + ["prev_date", "ret", "return_status", "return_exclusions"]], on=k_, how="outer",
+                                                                 suffixes=("_before", "_after"), indicator=True)
+    diff = ba[(ba._merge != "both") | (ba.return_status_before != ba.return_status_after) |
+              ~(((ba.ret_before - ba.ret_after).abs() < 1e-15) | (ba.ret_before.isna() & ba.ret_after.isna()))].copy()
+    def _why(x):
+        if x._merge != "both":
+            return "UNEXPLAINED: row only on one side"
+        if x.return_status_before == "ok" and str(x.return_status_after).startswith("excluded:") and x.return_exclusions:
+            return "K1 exclusion " + x.return_exclusions
+        return "UNEXPLAINED"
+    diff["explanation"] = [_why(x) for x in diff.itertuples()] if len(diff) else []
+    os.makedirs(f"{OUT}/validation", exist_ok=True)
+    diff.drop(columns="_merge").sort_values(k_).to_csv(f"{OUT}/validation/k1_q1_before_after.csv", index=False, lineterminator="\n")
+    unexpl = int(diff.explanation.str.startswith("UNEXPLAINED").sum()) if len(diff) else 0
+    res_new = R.evaluate(req, rd("open_items/research_open_items.csv"))
+    promised = {x["issue_id"] for x in res_new["reasons"] if "EXCLUDE_RETURNS" in str(x["action"])}
+    applied_iss = {x["issue_id"] for x in lq.manifest()["return_exclusion_log"] if x["status"] == "applied"}
+    q1_tab = ap[ap.symbol.isin(members) & (ap.series == "EQ") & (ap.previous_observation_date >= "2010-01-01") & (ap.return_end_date <= "2015-12-31")]
+    q1_tab = q1_tab[[(d, s_) in mem_pairs and (p0, s_) in mem_pairs for d, s_, p0 in zip(q1_tab.return_end_date, q1_tab.symbol, q1_tab.previous_observation_date)]]
+    got_q1 = set(zip(new[new.return_exclusions != ""].symbol, new[new.return_exclusions != ""].date))
+    t.add("Q1b Nifty 50 2010-2015 returns on the standard path, before/after explained", "research_query",
+          "every changed return explained by a K1 exclusion",
+          f"usable before {int((oldr.return_status == 'ok').sum())}, after {int((new.return_status == 'ok').sum())}; changed {len(diff)}; unexplained {unexpl}",
+          unexpl == 0 and len(new) == len(oldr), "validation/k1_q1_before_after.csv", "CRITICAL")
+    t.add("K1-11 restriction engine and returned data agree (Q1)", "k1", "applied issues within promised issues; every table row in the Q1 universe applied",
+          f"promised {sorted(promised & set(want))}; applied {sorted(applied_iss)}; table rows in universe {len(q1_tab)}, applied {len(set(zip(q1_tab.symbol, q1_tab.return_end_date)) & got_q1)}",
+          applied_iss <= promised and set(zip(q1_tab.symbol, q1_tab.return_end_date)) <= got_q1, "restriction engine + loader.returns + return_exclusions.csv", "CRITICAL")
+    k1_summary = {"q1_before_usable": int((oldr.return_status == "ok").sum()), "q1_after_usable": int((new.return_status == "ok").sum()),
+                  "q1_rows": len(new), "q1_changed": len(diff), "q1_unexplained": unexpl,
+                  "q1_status_before": {k: int(v) for k, v in oldr.return_status.value_counts().items()},
+                  "q1_status_after": {k: int(v) for k, v in new.return_status.value_counts().items()},
+                  "q1_exclusions_by_issue": {k: int(v) for k, v in pd.Series([x["issue_id"] for x in lq.manifest()["return_exclusion_log"] if x["status"] == "applied"]).value_counts().items()},
+                  "q1_not_applied": [x for x in lq.manifest()["return_exclusion_log"] if x["status"] != "applied"][:200]}
+
     df = pd.DataFrame(t.rows)
     os.makedirs(f"{OUT}/validation", exist_ok=True)
     df.to_csv(f"{OUT}/validation/phase7_tests.csv", index=False)
     man = ld.manifest()
     json.dump({"tests": len(df), "passed": int(df.passed.sum()), "failed": df[~df.passed].name.tolist(), "hf_revision": rev, "cutoff": cutoff,
                "lock_sha256": lock["lock_sha256"], "runner_commit": os.environ.get("GITHUB_SHA", ""), "query_manifest": man,
-               "query_restriction_result": res}, open(f"{OUT}/validation/phase7_tests_summary.json", "w"), indent=1, default=str)
-    _commit([f"{OUT}/validation/phase7_tests.csv", f"{OUT}/validation/phase7_tests_summary.json"], f"phase 7 ({RESEARCH_VERSION}): executable tests and validation")
+               "query_restriction_result": res, "k1": k1_summary}, open(f"{OUT}/validation/phase7_tests_summary.json", "w"), indent=1, default=str)
+    _commit([f"{OUT}/validation/phase7_tests.csv", f"{OUT}/validation/phase7_tests_summary.json", f"{OUT}/validation/k1_q1_before_after.csv"],
+            f"phase 7 ({RESEARCH_VERSION}): executable tests and validation")
     print(json.dumps({"tests": len(df), "passed": int(df.passed.sum()), "failed": df[~df.passed].name.tolist()}))
 
 
@@ -751,30 +946,103 @@ def manifest7():
     pq_ = ld.table("participant_quarantine")
     ex += [{"dataset": "participant", "key": f"{r.date}|{r.kind}|{r.client_type}|{r.quarantined_fields}", "reason": r.label, "issue_id": "OI-PT-001", "applied_by": "loader"} for r in pq_.itertuples()]
     exm = pd.DataFrame(ex)
+    exm["operation"] = np.where(exm.dataset == "cm", "price_row_quarantine", "source_row_exclusion")
+    exm.loc[exm.reason.astype(str).str.startswith("field_nulled") | ((exm.dataset == "participant") & ~exm.key.astype(str).str.endswith("|all")), "operation"] = "field_nullification"
     exm["rule"] = "values kept in the source log; record excluded from research outputs; reinstatable with evidence"
+    # return-level exclusions (K1): every applicable row of the full-history table
+    k1 = pd.read_csv(get_o(f"{HFOUT}/returns/return_exclusions.csv"), dtype=str, keep_default_na=False)
+    k1a = k1[k1.applies == "True"]
+    exm = pd.concat([exm, pd.DataFrame({"dataset": "cm", "key": k1a.symbol + "|" + k1a.series + "|" + k1a.previous_observation_date + ".." + k1a.return_end_date,
+                                        "reason": k1a.exclusion_reason, "issue_id": k1a.issue_id, "applied_by": "loader.returns",
+                                        "operation": "return_exclusion", "rule": "rule " + k1a.exclusion_rule_version + "; daily return excluded; prices kept",
+                                        "reference": k1a.exclusion_id})], ignore_index=True)
+    # research-window restrictions enforced by the loader / restriction engine
+    win = [("cm|cm_adjusted|after cutoff", "after_research_cutoff", "OI-PL-001", "loader refuses windows after the cutoff and trims later rows"),
+           ("cm|cm_adjusted|2000-01-03..2004-12-31", "incomplete_pre_2005_ca_coverage", "OI-CA-001", "RESTRICTED: needs a documented override"),
+           ("delivery|2002-01-01..2002-02-28", "ambiguous_early_2002_quantity_semantics", "OI-DL-001", "BLOCKED by the restriction engine"),
+           ("fo lots|..2024-07-05", "derived_unverified_lot_sizes", "OI-FO-001", "RESTRICTED for P&L and position sizing"),
+           ("index membership|all indices except NIFTY 50", "membership_not_reconstructed", "OI-IDX-007", "BLOCKED"),
+           ("ca events|announcement-time signals", "no_announcement_dates", "OI-CA-007", "BLOCKED")]
+    exm = pd.concat([exm, pd.DataFrame([{"dataset": k.split("|")[0], "key": k, "reason": r_, "issue_id": i_, "applied_by": "loader/restriction engine",
+                                         "operation": "research_window_restriction", "rule": ru} for k, r_, i_, ru in win])], ignore_index=True)
+    # multi-session exclusions are run-specific: listed for the example run below
     os.makedirs(f"{OUT}/manifests", exist_ok=True)
-    exm.to_csv(f"{OUT}/manifests/exclusion_manifest.csv", index=False, lineterminator="\n")
     oi = pd.read_csv(get_o(f"{HFOUT}/open_items/research_open_items.csv"), dtype=str, keep_default_na=False)
     req = dict(research_types=["cross_sectional_equity", "index_membership_universe"], datasets=["cm_adjusted", "nifty50_membership"],
                start="2010-01-01", end="2015-12-31", indices=["NIFTY 50"])
     res = R.evaluate(req, oi)
     ld_run = _loader(lock)  # fresh loader: the lineage record must hold only this run's inputs and exclusions
-    _ = ld_run.cm("2010-01-01", "2010-03-31")
-    lin = lineage.run_record(ld_run, res, req, os.environ.get("GITHUB_SHA", ""), "example lineage record (Phase 7H)")
+    dmm = pd.read_parquet(get_o(f"{HFOUT}/membership/nifty50_daily_members.parquet"))
+    dmm = dmm[(dmm.date >= "2010-01-01") & (dmm.date <= "2010-12-31")]
+    rr_ = ld_run.returns("2010-01-01", "2010-12-31", series=("EQ",), symbols=sorted(set(dmm.symbol)), universe=set(zip(dmm.date, dmm.symbol)))
+    ms = []
+    for (sy, se), g in rr_.groupby(["symbol", "series"]):
+        g = g.sort_values("date")
+        for k_ in range(0, len(g) - 5, 5):   # 5-session returns
+            v, why = ld_run.multi_session_return(rr_, sy, se, g.date.iloc[k_], g.date.iloc[k_ + 5])
+            if v is None and "excluded" in why:
+                ms.append({"dataset": "cm", "key": f"{sy}|{se}|{g.date.iloc[k_]}..{g.date.iloc[k_ + 5]}", "reason": "multi_session_component_excluded",
+                           "issue_id": why, "applied_by": "loader.multi_session_return (example run)", "operation": "multi_session_return_exclusion",
+                           "rule": "a multi-session return is unusable when any component daily return is excluded", "reference": ld_run.run_id})
+    exm = pd.concat([exm, pd.DataFrame(ms, columns=exm.columns)], ignore_index=True)
+    exm = exm[["operation", "dataset", "key", "reason", "issue_id", "applied_by", "rule", "reference"]].fillna("")
+    exm.to_csv(f"{OUT}/manifests/exclusion_manifest.csv", index=False, lineterminator="\n")
+    lin = lineage.run_record(ld_run, res, req, os.environ.get("GITHUB_SHA", ""), "example lineage record (7-1.1): Nifty 50 2010 daily and 5-session returns")
     json.dump(lin, open(f"{OUT}/manifests/example_run_lineage.json", "w"), indent=1, default=str)
     bm.to_csv(f"{OUT}/manifests/build_manifest.csv", index=False, lineterminator="\n")
-    meta = {"research_version": RESEARCH_VERSION, "hf_revision_inputs": rev, "hf_revision_outputs_read": head, "input_lock_sha256": lock["lock_sha256"],
-            "cutoff_date": lock["cutoff_date"], "runner_commit": os.environ.get("GITHUB_SHA", ""), "research_modules_sha256": lineage.code_hashes(),
-            "python": platform.python_version(), "pandas": pd.__version__, "pyarrow": __import__("pyarrow").__version__,
-            "adjustment_version": C.ADJUSTMENT_VERSION, "outputs": len(bm), "determinism_recheck": det,
-            "exclusion_manifest_rows": len(exm), "exclusions_by_dataset": {k: int(v) for k, v in exm.dataset.value_counts().items()},
-            "rebuild": "repair_7.yml tasks: open_items -> pin -> build -> validate7 -> manifest7 at runner_commit; loader reads the lock",
-            "version_note": "repair/06c/manifest.json says 6C-1 (bundle constant); the adjustment version in force is 6C-2, read from adjustment_factors.csv and cm_adjusted/summary.json (OI-CA-013)"}
+    from research.open_items_spec import REGISTER_VERSION
+    fsha = lambda name: lock["files"][C.REFERENCE_FILES[name]]["sha256"]
+    osha = lambda rel: next((r_.sha256 for r_ in bm.itertuples() if r_.path == f"{HFOUT}/{rel}"), None)
+    mods = lineage.code_hashes()
+    sessions_ = pd.read_csv(get_o(f"{HFOUT}/universe/trading_sessions.csv"), dtype=str).session
+    meta = {
+        "dataset_version": RESEARCH_VERSION, "base_dataset_version": BASE_VERSION,
+        "input_revision": {"default": rev, "per_file_overrides": {p_: m["revision"] for p_, m in lock["files"].items() if m.get("revision")}},
+        "input_lock_sha256": lock["lock_sha256"], "base_input_lock_sha256": lock.get("base_lock_sha256"),
+        "configuration_version": C.RESEARCH_VERSION, "configuration_sha256": mods.get("config.py"),
+        "loader_version": f"{C.RESEARCH_VERSION}/loader.py sha256 {mods.get('loader.py')}",
+        "runner_commit": os.environ.get("GITHUB_SHA", ""), "code_repository": "github.com/nirmal4090/nse-daily-runner", "module_hashes": mods,
+        "adjustment_version": C.ADJUSTMENT_VERSION, "parser_version": C.PARSER_VERSION,
+        "adjustment_factors_sha256": fsha("adjustment_factors"),
+        "symbol_mapping_version": {"source": C.REFERENCE_FILES["symbol_continuity"], "sha256": fsha("symbol_continuity"), "phase": "6C-2",
+                                   "security_master_sha256": osha("security_master/security_master.csv")},
+        "membership_version": {"source": C.REFERENCE_FILES["nifty50_membership"], "sha256": fsha("nifty50_membership"),
+                               "changes_sha256": fsha("nifty50_changes"), "table_sha256": osha("membership/index_membership.csv")},
+        "fo_reference_version": {"lot_sizes_source_sha256": fsha("lot_sizes"), "expiries_source_sha256": fsha("expiries"),
+                                 "contract_master_sha256": osha("fo_reference/contract_master.parquet"), "eligibility_sha256": osha("fo_reference/stock_eligibility_spells.csv")},
+        "open_items_register_version": REGISTER_VERSION, "open_items_register_sha256": osha("open_items/research_open_items.csv"),
+        "k1_rule_version": __import__("research.pit", fromlist=["K1_RULE_VERSION"]).K1_RULE_VERSION,
+        "return_exclusions_sha256": osha("returns/return_exclusions.csv"),
+        "cutoff_date": lock["cutoff_date"], "date_range": {"from": sessions_.min(), "to": sessions_.max(), "sessions": int(len(sessions_))},
+        "universe_definition": ("CM symbol-series in EQ/BE/BZ; observed universe = rows present on a session; eligible historical universe = "
+                                "every symbol-series between its first and last observation, with a status on days without a row; "
+                                "Nifty 50 membership from press releases, available from the session after release"),
+        "exclusion_manifest_version": RESEARCH_VERSION, "exclusion_manifest_sha256": sha(f"{OUT}/manifests/exclusion_manifest.csv"),
+        "exclusion_manifest_by_operation": {k: int(v) for k, v in exm.operation.value_counts().sort_index().items()},
+        "validation_report_version": RESEARCH_VERSION, "validation_report_sha256": osha("validation/phase7_tests.csv"),
+        "determinism_report_sha256": osha("determinism/determinism_report.csv"),
+        "build_timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "rebuild_recipe": "repair_7.yml at runner_commit: open_items -> pin_derived -> build -> validate7 -> indep7 -> manifest7; determinism7 re-runs 7-1 at its own commits",
+        "python": platform.python_version(), "pandas": pd.__version__, "pyarrow": __import__("pyarrow").__version__,
+        "hf_revision_outputs_read": head, "outputs": len(bm), "determinism_recheck_in_job": det,
+        "unavailable_fields": {k: "not produced yet when this manifest was built" for k in ("determinism_report_sha256", "validation_report_sha256")
+                               if (k == "determinism_report_sha256" and osha("determinism/determinism_report.csv") is None) or
+                                  (k == "validation_report_sha256" and osha("validation/phase7_tests.csv") is None)},
+        "version_note": "repair/06c/manifest.json says 6C-1 (bundle constant); the adjustment version in force is 6C-2, read from adjustment_factors.csv and cm_adjusted/summary.json (OI-CA-013)"}
+    REQUIRED = ["dataset_version", "input_revision", "input_lock_sha256", "configuration_version", "configuration_sha256", "loader_version", "runner_commit",
+                "module_hashes", "adjustment_version", "parser_version", "symbol_mapping_version", "membership_version", "fo_reference_version",
+                "open_items_register_version", "open_items_register_sha256", "cutoff_date", "date_range", "universe_definition",
+                "exclusion_manifest_version", "exclusion_manifest_sha256", "validation_report_version", "build_timestamp", "rebuild_recipe"]
+    missing = [k for k in REQUIRED if meta.get(k) in (None, "", {})]
+    meta["schema_check"] = {"required_fields": REQUIRED, "missing_or_empty": missing}
     json.dump(meta, open(f"{OUT}/manifests/build_manifest.json", "w"), indent=1)
     _commit([f"{OUT}/manifests/{f}" for f in ("build_manifest.csv", "build_manifest.json", "exclusion_manifest.csv", "example_run_lineage.json")],
             f"phase 7 ({RESEARCH_VERSION}): build manifest, exclusion manifest, lineage")
-    print(json.dumps({"outputs": len(bm), "determinism": det, "exclusions": meta["exclusions_by_dataset"]}))
+    print(json.dumps({"outputs": len(bm), "determinism_in_job": det, "exclusions_by_operation": meta["exclusion_manifest_by_operation"],
+                      "schema_missing": missing}))
+    if missing:
+        sys.exit(1)
 
 
 if __name__ == "__main__":
-    {"open_items": open_items, "pin": pin, "build": build, "validate7": validate7, "manifest7": manifest7}[sys.argv[1]]()
+    {"open_items": open_items, "pin": pin, "pin_derived": pin_derived, "build": build, "validate7": validate7, "manifest7": manifest7}[sys.argv[1]]()

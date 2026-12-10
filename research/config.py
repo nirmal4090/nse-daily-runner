@@ -2,7 +2,8 @@
 quarantine sources and version requirements. The input lock (research/<version>/manifests/input_lock.json) pins
 every one of these files by HF revision, SHA-256, rows, schema and date range; the loader refuses anything else.
 """
-RESEARCH_VERSION = "7-1"
+RESEARCH_VERSION = "7-1.1"
+BASE_RESEARCH_VERSION = "7-1"   # 7-1.1 reuses the 7-1 input lock unchanged, adding only the 7-1.1 register (per-file revision)
 ADJUSTMENT_VERSION = "6C-2"
 PARSER_VERSION = "stage1-parser-v2"
 YEARS = list(range(2000, 2027))
@@ -71,7 +72,7 @@ REFERENCE_FILES = {
     "participant_labels": "repair/06_reference/implementation/participant_labels.csv",
     "fo_coverage": "fo_unified/coverage.csv",
     "gaps": "integrity_report/final/audit/gaps.csv",
-    "open_items": "research/7-1/open_items/research_open_items.csv",
+    "open_items": "research/7-1.1/open_items/research_open_items.csv",
     "nse_delisted": "repair/06b_audit/probe/nse_delisted.csv",
 }
 
