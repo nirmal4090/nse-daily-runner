@@ -592,7 +592,7 @@ def validate():
         mm = re.search(r"split|sub-?division|consolidat", t)
         if mm:
             tail = t[mm.start():]
-            pair = re.search(r"([0-9]+(?:\.[0-9]+)?)\s*/?-?\s*(?:per\s*share\s*)?to\s*(?:rs|re)?\.?\s*([0-9]+(?:\.[0-9]+)?)", tail)
+            pair = re.search(r"([0-9]+(?:\.[0-9]+)?)[^0-9]{0,40}?(?<![a-z])to\s*(?:rs|re|inr)?\.?\s*([0-9]+(?:\.[0-9]+)?)", tail)
             if pair:
                 k["fv"] = float(pair.group(2)) / float(pair.group(1))
         return k
@@ -613,7 +613,12 @@ def validate():
                                    ("has_spl", bool(re.search(r"\bspl", t_))), ("has_bon_abbrev", bool(re.search(r"\bbon\b", t_))),
                                    ("has_bonus_word", "bonus" in t_), ("has_split_word", bool(re.search(r"split|sub-?div|consolidat", t_))),
                                    ("has_non_equity_word", bool(re.search(r"deb|preference|ncrps|\brps\b|\bncd|warrant|redeemable", t_))),
-                                   ("multiple_nse_records", " || " in t_), ("before_2011", r["ex_date"] < "2011")):
+                                   ("multiple_nse_records", " || " in t_), ("before_2011", r["ex_date"] < "2011"),
+                                   ("main_has_bonus", "bonus" in r["components"]), ("main_has_split", "split" in r["components"]),
+                                   ("main_has_consolidation", "consolidation" in r["components"]), ("indep_has_fv", "fv" in kk),
+                                   ("indep_has_bonus", "bonus" in kk), ("text_has_from", " from " in f" {t_} "), ("text_has_each", "each" in t_),
+                                   ("text_has_equity_share", "equity share" in t_), ("text_has_paise_or_decimal", bool(re.search(r"paise|[0-9]\.[0-9]", t_))),
+                                   ("text_has_capital_reduction", "reduction" in t_), ("text_has_scheme", "scheme" in t_)):
                     mism_flags[flag] += bool(cond)
     check("factors_reparsed_independently", mism == 0, mism)
     res["reparse_mismatch_flag_counts"] = dict(mism_flags)
