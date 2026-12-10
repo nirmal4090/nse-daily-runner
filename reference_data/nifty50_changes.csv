@@ -168,7 +168,7 @@ ind_prs20082020,,2020-08-20,2020-09-25,include,SBI Life Insurance Co. Ltd.,SBILI
 ind_prs23022021,,2021-02-23,2021-03-31,exclude,GAIL (India) Ltd.,GAIL,
 ind_prs23022021,,2021-02-23,2021-03-31,include,Tata Consumer Products Ltd.,TATACONSUM,
 ind_prs24022022_1,,2022-02-24,2022-03-31,exclude,Indian Oil Corporation Ltd.,IOC,
-ind_prs24022022,,2022-02-24,2022-03-31,include,Apollo Hospitals Enterprise Ltd.,APOLLOHOSP,
+ind_prs24022022_1,,2022-02-24,2022-03-31,include,Apollo Hospitals Enterprise Ltd.,APOLLOHOSP,
 ind_prs01092022,,2022-09-01,2022-09-30,exclude,Shree Cement Ltd.,SHREECEM,
 ind_prs01092022,,2022-09-01,2022-09-30,include,Adani Enterprises Ltd.,ADANIENT,
 ind_prs04072023,,2023-07-04,2023-07-13,exclude,HDFC Ltd.,HDFC,amalgamation with HDFC Bank
