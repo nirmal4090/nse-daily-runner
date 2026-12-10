@@ -115,7 +115,7 @@ ITEMS = [
 
     dict(issue_id="OI-CA-007", legacy=["P6C-ca_announcement_dates"], phase_origin="6C", dataset="corporate_actions",
          issue_category="point_in_time_availability",
-         description="No announcement date or timestamp for any corporate action. Only ex-date (and record date where NSE gives it) are known.",
+         description="No announcement date or timestamp for any corporate action. The NSE API field caBroadcastDate exists but is empty in all 43,060 records. Only ex-date (and record date where NSE gives it) are known.",
          root_cause="The NSE corporate-action API does not carry announcement/broadcast dates for these records.",
          affected_fields="announcement_date;announcement_timestamp;available_date;available_timestamp",
          sel=[dict(file=C6 + "adjustment_factors.csv", where={}, date="ex_date", symbol="symbol")], count_unit="Stage 1 events; all 43,060 NSE records lack the date",

@@ -72,6 +72,7 @@ REFERENCE_FILES = {
     "fo_coverage": "fo_unified/coverage.csv",
     "gaps": "integrity_report/final/audit/gaps.csv",
     "open_items": "research/7-1/open_items/research_open_items.csv",
+    "nse_delisted": "repair/06b_audit/probe/nse_delisted.csv",
 }
 
 # Present in the dataset but refused for research reads (they still contain quarantined rows, or are unaudited).

@@ -7,6 +7,7 @@ Logs print counts only.
 """
 import csv, hashlib, json, os, re, sys, time
 from collections import Counter
+import numpy as np
 import pandas as pd
 from huggingface_hub import hf_hub_download, CommitOperationAdd
 import hf_sync
@@ -274,5 +275,184 @@ def load_lock():
     return json.load(open(p))
 
 
+BUILD_ACK = "Reference build covers the full history; the pre-2005 corporate-action limitation is labelled on every affected row (OI-CA-001)"
+
+
+def _loader(lock, extra=()):
+    from research import loader as L
+    ov = [L.Override("restriction:OI-CA-001", BUILD_ACK, "phase7-build-job")] + list(extra)
+    return L.ResearchLoader(lock, _fetcher(lock["hf_revision"]), overrides=ov, run_id=f"build-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}")
+
+
+def _sessions(ld):
+    from research import config as C
+    ds = set()
+    for y in C.DATASETS["cm"]["years"]:
+        ds |= set(ld._parquet("cm", y, ["date"]).date)
+    return sorted(ds)
+
+
+def _write(df, rel):
+    p = f"{OUT}/{rel}"
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    if rel.endswith(".parquet"):
+        df.to_parquet(p, index=False)
+    else:
+        df.to_csv(p, index=False, lineterminator="\n")
+    return p
+
+
+def build():
+    """7B-7F reference layer from the locked inputs. One HF commit."""
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    from research import config as C, pit
+    lock = load_lock()
+    ld = _loader(lock)
+    rep, files = {"hf_revision": lock["hf_revision"], "cutoff": lock["cutoff_date"], "lock_sha256": lock["lock_sha256"]}, []
+    sessions = _sessions(ld)
+    rep["sessions"] = len(sessions)
+    _write(pd.DataFrame({"session": sessions}), "universe/trading_sessions.csv")
+    files.append(f"{OUT}/universe/trading_sessions.csv")
+
+    # ---------------- CM observations (raw, before quarantine) for universe and security master
+    obs = pd.concat([ld._parquet("cm", y, ["date", "symbol", "series", "isin"]) for y in C.DATASETS["cm"]["years"]], ignore_index=True)
+    allser = obs.groupby("series").size()
+    rep["cm_rows_by_series_top"] = {k: int(v) for k, v in allser.sort_values(ascending=False).head(15).items()}
+    obs = obs[obs.series.isin(C.DEFAULT_SERIES)]
+    q = ld.table("cm_spike_quarantine")
+    rr = ld.table("register_records")
+    rr = rr[rr.issue_id == "P3-unresolved_cm_ohlc"]
+    quarantined = set(zip(q.date, q.symbol, q.series)) | {(d, k.split("|")[0], k.split("|")[1]) for d, k in zip(rr.date, rr.contract_or_key)}
+
+    # ---------------- 7E security master
+    cont = ld.table("symbol_continuity")
+    cms = obs.groupby("symbol").date.agg(first_date="min", last_date="max").reset_index()
+    sm = pit.security_master(cont, cms)
+    sp = pit.symbol_spells(cont, sm)
+    isins = obs[obs.isin != ""].groupby("symbol").isin.agg(lambda s: "|".join(sorted(set(s))))
+    sm["isins_observed"] = sm.symbol.map(isins)
+    files += [_write(sm, "security_master/security_master.csv"), _write(sp, "security_master/symbol_spells.csv")]
+    rep["security_master"] = {"symbols": len(sm), "securities": int(sm.security_id.nunique()),
+                              "by_mapping_status": {k: int(v) for k, v in sm.mapping_status.value_counts().items()},
+                              "linked_pairs_in_continuity": int(cont.status.str.startswith("linked").sum()),
+                              "ambiguous_pairs": int(cont.status.str.startswith("ambiguous").sum())}
+
+    # ---------------- 7B CM universe
+    dl = ld.table("nse_delisted")
+    delisted = dict(zip(dl.Symbol.str.strip(), dl["Delisted Date"].str.strip()))
+    renamed = set(cont[cont.status.str.startswith("linked")].old_symbol)
+    spells, daily = pit.cm_universe(obs[["date", "symbol", "series"]], sessions, quarantined, delisted, renamed)
+    files += [_write(spells, "universe/cm_universe_spells.csv"), _write(daily, "universe/cm_universe_nontraded_days.parquet")]
+    # daily counts: observed trading universe vs eligible historical universe (in life)
+    traded = obs.groupby("date").size()
+    inlife = pd.Series(0, index=sessions)
+    s_idx = {d: i for i, d in enumerate(sessions)}
+    diff = np.zeros(len(sessions) + 1, dtype=int)
+    for r in spells.itertuples():
+        diff[s_idx[r.first_observed]] += 1
+        diff[s_idx[r.last_observed] + 1] -= 1
+    inlife[:] = np.cumsum(diff)[:-1]
+    st = daily.groupby(["date", "status"]).size().unstack(fill_value=0)
+    cnt = pd.DataFrame({"session": sessions, "observed_rows": traded.reindex(sessions).fillna(0).astype(int).values,
+                        "eligible_in_life": inlife.values})
+    for c in st.columns:
+        cnt[c] = st[c].reindex(sessions).fillna(0).astype(int).values
+    files.append(_write(cnt, "universe/cm_universe_daily_counts.csv"))
+    rep["universe"] = {"symbol_series": len(spells), "end_reason": {k: int(v) for k, v in spells.end_reason.value_counts().items()},
+                       "nontraded_status": {k: int(v) for k, v in daily.status.value_counts().items()},
+                       "symbols_in_delisted_list_observed": int(spells.symbol.isin(delisted).sum())}
+
+    # ---------------- 7B index membership
+    mem = ld.table("nifty50_membership")
+    mt = pit.membership_table(mem, sessions)
+    files.append(_write(mt, "membership/index_membership.csv"))
+    dm = []
+    for d in sessions:
+        if d < mt.membership_start_date.min():
+            continue
+        for s_ in sorted(pit.members_on(mt, d)):
+            dm.append((d, "NIFTY 50", s_))
+    dm = pd.DataFrame(dm, columns=["date", "index_name", "symbol"])
+    files.append(_write(dm, "membership/nifty50_daily_members.parquet"))
+    sizes = dm.groupby("date").size()
+    rep["membership"] = {"spells": len(mt), "symbols": int(mt.symbol.nunique()), "daily_size": {k: int(v) for k, v in sizes.value_counts().items()},
+                         "verification_status": {k: int(v) for k, v in mt.verification_status.value_counts().items()}}
+    idx_names = sorted(p.split("/")[-1][:-4] for p in lock["files"] if p.startswith("index_history/") and p.endswith(".csv"))
+    cov = []
+    for n in idx_names:
+        f = lock["files"][f"index_history/{n}.csv"]
+        nm = n.replace("_", " ")
+        cov.append({"index_name": nm, "levels_from": f["date_min"], "levels_to": f["date_max"],
+                    "membership_history": "reconstructed 2000-01-03 to cutoff (press releases)" if n == "NIFTY_50" else "not reconstructed",
+                    "membership_research_status": "APPROVED_WITH_WARNINGS" if n == "NIFTY_50" else "BLOCKED (OI-IDX-007)",
+                    "current_list_use_for_past": "never"})
+    files.append(_write(pd.DataFrame(cov), "membership/index_coverage_matrix.csv"))
+
+    # ---------------- 7D corporate-action events
+    cls = ld.table("ca_classification")
+    fa = ld.table("adjustment_factors")
+    info = hf_sync.api.get_paths_info(hf_sync.repo_id(), ["repair/06b_audit/sources/nse_corporate_actions/all.csv"], repo_type="dataset",
+                                      revision=lock["hf_revision"], expand=True)
+    retr = str(info[0].last_commit.date)[:10] if info and info[0].last_commit else None
+    ev = pit.ca_events(cls, fa, retr)
+    files.append(_write(ev, "ca_events/ca_events.csv"))
+    rep["ca_events"] = {"records": len(ev), "stage1_in_scope": int(ev.stage1_in_scope.sum()),
+                        "stage1_status": {k: int(v) for k, v in ev.stage1_status.value_counts(dropna=False).items() if k is not None},
+                        "with_announcement_date": int(ev.announcement_date.notna().sum()), "source_retrieval_date": retr,
+                        "ex_date_unparsed": int(ev.ex_date.isna().sum())}
+
+    # ---------------- 7F F&O reference
+    exp = ld.table("expiries")
+    et = pit.expiry_table(exp, ld.table("early_ended_contracts"))
+    files.append(_write(et, "fo_reference/expiries.csv"))
+    lots = ld.table("lot_sizes")
+    lots = lots.assign(lot_size_status=lots.verification_status.map(pit.LOT_STATUS).fillna("unresolved"))
+    files.append(_write(lots, "fo_reference/lot_sizes.csv"))
+    futd, cm_rows = [], []
+    for y in C.DATASETS["fo"]["years"]:
+        f = ld.fo(f"{y}-01-01", min(f"{y}-12-31", lock["cutoff_date"]), columns=["date", "instrument", "symbol", "expiry", "strike", "option_type", "contracts", "label"])
+        if f.empty:
+            continue
+        f["expiry"] = f.expiry.astype(str).str[:10]
+        futd.append(f[f.instrument == "FUTSTK"][["date", "symbol"]].drop_duplicates())
+        f["traded"] = pd.to_numeric(f.contracts, errors="coerce").fillna(0) > 0
+        g = f.groupby(["instrument", "symbol", "expiry", "strike", "option_type"], dropna=False).agg(
+            first_seen=("date", "min"), last_seen=("date", "max"), sessions=("date", "nunique"),
+            sessions_traded=("traded", "sum")).reset_index()
+        g["year_file"] = y
+        cm_rows.append(g)
+        del f
+    cmaster = pd.concat(cm_rows, ignore_index=True)
+    cmaster = cmaster.groupby(["instrument", "symbol", "expiry", "strike", "option_type"], dropna=False).agg(
+        first_seen=("first_seen", "min"), last_seen=("last_seen", "max"), sessions=("sessions", "sum"),
+        sessions_traded=("sessions_traded", "sum")).reset_index()
+    cmaster = cmaster.merge(et[["symbol", "expiry", "expiry_category", "kind"]].drop_duplicates(["symbol", "expiry"]), on=["symbol", "expiry"], how="left")
+    cmaster["expiry_category"] = cmaster.expiry_category.fillna("unresolved")
+    files.append(_write(cmaster, "fo_reference/contract_master.parquet"))
+    el = pit.eligibility_spells(pd.concat(futd, ignore_index=True), sessions)
+    files.append(_write(el, "fo_reference/stock_eligibility_spells.csv"))
+    rep["fo_reference"] = {"contracts": len(cmaster), "by_instrument": {k: int(v) for k, v in cmaster.instrument.value_counts().items()},
+                           "expiry_category": {k: int(v) for k, v in et.expiry_category.value_counts().items()},
+                           "lot_status": {k: int(v) for k, v in lots.lot_size_status.value_counts().items()},
+                           "eligibility": {"symbols": int(el.symbol.nunique()), "spells": len(el), "current_at_cutoff": int((el.last_session == sessions[-1]).sum())}}
+
+    # ---------------- 7C price coverage (prices are served by the loader; not duplicated on HF)
+    pc = []
+    for y in C.DATASETS["cm"]["years"]:
+        px = ld.cm(f"{y}-01-01", min(f"{y}-12-31", lock["cutoff_date"]))
+        pc.append({"year": y, "rows": len(px), "rows_factor_not_1": int((px.adjustment_factor != 1).sum()),
+                   **{f"coverage:{k}": int(v) for k, v in px.adjustment_coverage_status.value_counts().items()},
+                   "rows_with_quality_flags": int((px.quality_flags != "").sum())})
+        del px
+    files.append(_write(pd.DataFrame(pc), "prices/price_coverage_by_year.csv"))
+    rep["loader_manifest"] = ld.manifest()
+    rep["outputs"] = {os.path.relpath(f, OUT): sha(f) for f in files}
+    os.makedirs(f"{OUT}/reports", exist_ok=True)
+    json.dump(rep, open(f"{OUT}/reports/build_report.json", "w"), indent=1, default=str)
+    files.append(f"{OUT}/reports/build_report.json")
+    _commit(files, f"phase 7 ({RESEARCH_VERSION}): reference layer 7B-7F from lock {lock['lock_sha256'][:12]}")
+    print(json.dumps({k: v for k, v in rep.items() if k not in ("loader_manifest", "outputs", "cm_rows_by_series_top")}, default=str)[:3000])
+
+
 if __name__ == "__main__":
-    {"open_items": open_items, "pin": pin}[sys.argv[1]]()
+    {"open_items": open_items, "pin": pin, "build": build}[sys.argv[1]]()
