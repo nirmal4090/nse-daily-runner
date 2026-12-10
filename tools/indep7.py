@@ -107,7 +107,8 @@ def run(fetch, rev, out):
     lots["mon"] = pd.to_datetime(lots.expiry).dt.strftime("%b-%y").str.upper()
 
     def parse_mktlots(txt):
-        rows = list(csv.reader(io.StringIO(txt)))
+        # some archived copies use bare CR line ends; normalise before parsing (content is not changed otherwise)
+        rows = list(csv.reader(io.StringIO(txt.replace("\r\n", "\n").replace("\r", "\n"))))
         hdr_i = next((i for i, r in enumerate(rows) if any(c.strip().upper() == "SYMBOL" for c in r)), None)
         if hdr_i is None:
             return {}
@@ -156,7 +157,11 @@ def run(fetch, rev, out):
         if txt.startswith("ERROR"):
             snapmeta.append({"kind": kind, "source": src, "snapshot_date": d, "entries": 0, "note": txt})
             continue
-        m = parse_mktlots(txt)
+        try:
+            m = parse_mktlots(txt)
+        except csv.Error as e:
+            snapmeta.append({"kind": kind, "source": src, "snapshot_date": d, "entries": 0, "note": f"PARSE_ERROR {e}"})
+            continue
         snapmeta.append({"kind": kind, "source": src, "snapshot_date": d, "entries": len(m), "sha256": hashlib.sha256(txt.encode("latin-1", "replace")).hexdigest()})
         if kind == "nse_probe":
             d = None
