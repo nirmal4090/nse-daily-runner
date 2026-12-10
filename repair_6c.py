@@ -1117,5 +1117,107 @@ def hf_get(path):
     return retry(hf_hub_download, hf_sync.repo_id(), path, repo_type="dataset", token=hf_sync.api.token, cache_dir="/tmp/hfget")
 
 
+COND = "review_conditions"
+
+
+def conditions():
+    """Phase 6C review conditions 1, 2, 4, 5 (record-level reconciliations; no data changes)."""
+    import bisect
+    local = dl("/tmp/co", [CA, "cm_unified/cm_*.parquet", f"{HF}/cm_adjusted/*.parquet", f"{HF}/adjustment_factors.csv", f"{HF}/symbol_continuity.csv",
+                           f"{B6}/symbol_changes_by_isin.csv"])
+    os.makedirs(f"{OUT}/{COND}", exist_ok=True)
+    out = {"version": VERSION}
+    # ---- 1. Stage 1 input records: 6B rule (subject has split|bonus, parsed ex-date) vs 6C rule (adds sub-division, consolidation)
+    ca = pd.read_csv(f"{local}/{CA}", dtype=str, keep_default_na=False)
+    ca["nse_row"] = range(2, len(ca) + 2)
+    ca["exd"] = pd.to_datetime(ca.exDate, format="%d-%b-%Y", errors="coerce").dt.strftime("%Y-%m-%d")
+    sub = ca.subject.str.lower()
+    in6b = ca.exd.notna() & sub.str.contains("split|bonus", regex=True)
+    in6c = sub.str.contains(r"bonus|split|sub-?division|consolidat", regex=True)
+    diff = ca[in6b != in6c].copy()
+    diff["in_6b_count"], diff["in_6c_count"] = in6b[in6b != in6c], in6c[in6b != in6c]
+    diff["reason"] = ["6C rule adds consolidation wording" if "consolidat" in x.lower() else
+                      ("6C rule adds sub-division wording" if re.search(r"sub-?division", x, re.I) else
+                       ("ex-date not parseable (6B required a parsed ex-date)" if b != b or not b else "other")) for x, b in zip(diff.subject, diff.exd)]
+    diff[["nse_row", "symbol", "isin", "exDate", "subject", "in_6b_count", "in_6c_count", "reason"]].to_csv(f"{OUT}/{COND}/stage1_record_reconciliation.csv", index=False)
+    out["c1"] = {"records_6b_rule": int(in6b.sum()), "records_6c_rule": int(in6c.sum()), "only_in_6c": int((in6c & ~in6b).sum()),
+                 "only_in_6b": int((in6b & ~in6c).sum()), "by_reason": diff.reason.value_counts().astype(int).to_dict()}
+    # ---- 2. boundary-rule sensitivity (factors are never created by the rule; it only accepts or rejects NSE ratios)
+    fe = pd.read_csv(f"{local}/{HF}/adjustment_factors.csv", dtype=str, keep_default_na=False)
+    tested = fe[fe.pre_close != ""].copy()
+    f_ = tested.factor.astype(float)
+    imp = tested.ex_close.astype(float) / tested.pre_close.astype(float)
+    resid = (imp.apply(math.log) - f_.apply(math.log))
+    closer = resid.abs() < imp.apply(math.log).abs()
+    grid = {}
+    for lab, lim in (("25pct", 1.25), ("35pct_current", 1.35), ("50pct", 1.5), ("75pct", 1.75), ("100pct", 2.0), ("no_limit", float("inf"))):
+        acc = closer & (resid.abs() <= math.log(lim))
+        grid[lab] = {"accepted": int(acc.sum()), "rejected": int((~acc).sum())}
+    grid["no_closer_rule_no_limit"] = {"accepted": int(len(tested)), "rejected": 0}
+    out["c2"] = {"events_with_boundary_prices": int(len(tested)), "grid": grid,
+                 "note": "Counts are before same-company de-duplication. Every applied factor is the NSE ratio itself; the rule cannot create or change a factor."}
+    rej = fe[fe.status.str.startswith("not_applied:boundary_inconsistent")].copy()
+    rr = resid[tested.status.str.startswith("not_applied:boundary_inconsistent")]
+    rej["implied_ratio"] = (rej.ex_close.astype(float) / rej.pre_close.astype(float)).round(4)
+    rej["closer_to_factor_than_to_no_event"] = closer[rej.index].values
+    rej["residual_after_factor"] = rej.residual_move_after_factor
+    rej["accepted_if_limit_50pct"] = (rej.closer_to_factor_than_to_no_event & (rr.abs() <= math.log(1.5)).values).values
+    rej["accepted_if_no_limit"] = rej.closer_to_factor_than_to_no_event.values
+    rej["nse_evidence"] = [f"{n} NSE record(s); record date {rd or 'none'}" for n, rd in zip(rej.nse_records, rej.record_date)]
+    rej["days_pre_to_ex_session"] = [(pd.Timestamp(b) - pd.Timestamp(a)).days for a, b in zip(rej.pre_session, rej.ex_session)]
+    cols = ["symbol", "ex_date", "isin", "nse_subject", "nse_evidence", "factor", "pre_session", "pre_close", "ex_session", "ex_close", "days_pre_to_ex_session",
+            "implied_ratio", "residual_after_factor", "closer_to_factor_than_to_no_event", "accepted_if_limit_50pct", "accepted_if_no_limit", "status"]
+    rej[cols].to_csv(f"{OUT}/{COND}/boundary_rejected_events.csv", index=False)
+    out["c2"]["rejected_28"] = {"count": len(rej), "not_closer_to_factor": int((~rej.closer_to_factor_than_to_no_event).sum()),
+                                "accepted_at_50pct": int(rej.accepted_if_limit_50pct.sum()), "accepted_with_no_limit": int(rej.accepted_if_no_limit.sum()),
+                                "gap_over_10_days": int((rej.days_pre_to_ex_session > 10).sum())}
+    # ---- 4. symbol continuity: final reconciliation, unresolved table, link rules re-checked
+    sc = pd.read_csv(f"{local}/{HF}/symbol_continuity.csv", dtype=str, keep_default_na=False)
+    cm = load_cm(local, ("date", "symbol", "series", "isin"))
+    cme = cm[cm.series.isin(["EQ", "BE", "BZ", "SM", "ST"])]
+    last_isin = cme[cme["isin"].astype(str).str.len() == 12].sort_values("date").groupby("symbol")["isin"].last().to_dict()
+    first_isin = cme[cme["isin"].astype(str).str.len() == 12].sort_values("date").groupby("symbol")["isin"].first().to_dict()
+    days = {s: set(g.date) for s, g in cme[cme.symbol.isin(set(sc.old_symbol) | set(sc.new_symbol))].groupby("symbol")}
+    L = sc[sc.join_histories == "True"].copy()
+    L["has_nse_record"] = L.nse_line != ""
+    L["overlapping_trading_days"] = [len(days.get(o, set()) & days.get(n, set())) for o, n in zip(L.old_symbol, L.new_symbol)]
+    L["old_last_isin"] = L.old_symbol.map(last_isin).fillna("")
+    L["new_first_isin"] = L.new_symbol.map(first_isin).fillna("")
+    L["isin_check"] = ["isin_continuous" if a and a == b else ("isin_changed" if a and b else "isin_not_available (pre-ISIN CM period)") for a, b in zip(L.old_last_isin, L.new_first_isin)]
+    L.to_csv(f"{OUT}/{COND}/symbol_links_checked.csv", index=False)
+    U = sc[(sc.join_histories != "True") & ~sc.status.str.startswith("not_applicable")].copy()
+    U["auto_join"] = False
+    U["handling"] = "excluded from automatic joins; histories stay separate until resolved with evidence"
+    U.to_csv(f"{OUT}/{COND}/symbol_mapping_unresolved.csv", index=False)
+    out["c4"] = {"rows": len(sc), "linked": len(L), "not_applicable": int(sc.status.str.startswith("not_applicable").sum()), "unresolved": len(U),
+                 "unresolved_by_status": U.status.value_counts().astype(int).to_dict(),
+                 "linked_without_nse_record": int((~L.has_nse_record).sum()), "linked_with_overlapping_days": int((L.overlapping_trading_days > 0).sum()),
+                 "linked_isin_check": L.isin_check.value_counts().astype(int).to_dict()}
+    # ---- 5. cm_adjusted vs current cm_unified: keys, row counts, all raw columns
+    yrs = []
+    for f in sorted(glob.glob(f"{local}/cm_unified/cm_*.parquet")):
+        y = re.search(r"cm_(\d{4})", f).group(1)
+        raw = pd.read_parquet(f)
+        ap = f"{local}/{HF}/cm_adjusted/cm_adjusted_{y}.parquet"
+        adj = pd.read_parquet(ap) if os.path.exists(ap) else pd.DataFrame(columns=raw.columns)
+        key = ["date", "symbol", "series"]
+        rk = raw[key].astype(str).apply(tuple, axis=1)
+        ak = adj[key].astype(str).apply(tuple, axis=1) if len(adj) else pd.Series([], dtype=object)
+        cells = -1
+        if len(raw) == len(adj) and (rk.values == ak.values).all():
+            cells = int(sum((raw[c].astype(str).values != adj[c].astype(str).values).sum() for c in raw.columns))
+        yrs.append({"year": y, "cm_unified_rows": len(raw), "cm_adjusted_rows": len(adj), "keys_identical_in_order": bool(len(raw) == len(adj) and (rk.values == ak.values).all()),
+                    "duplicate_keys_raw": int(rk.duplicated().sum()), "raw_column_cells_differing": cells,
+                    "missing_raw_columns_in_adjusted": "|".join(c for c in raw.columns if c not in adj.columns),
+                    "cm_unified_sha256": sha(f), "cm_adjusted_sha256": sha(ap) if os.path.exists(ap) else ""})
+    Y = pd.DataFrame(yrs)
+    Y.to_csv(f"{OUT}/{COND}/cm_adjusted_vs_cm_unified.csv", index=False)
+    out["c5"] = {"years": len(Y), "rows_unified": int(Y.cm_unified_rows.sum()), "rows_adjusted": int(Y.cm_adjusted_rows.sum()),
+                 "years_not_identical": Y[(~Y.keys_identical_in_order) | (Y.raw_column_cells_differing != 0) | (Y.missing_raw_columns_in_adjusted != "")].year.tolist()}
+    json.dump(out, open(f"{OUT}/{COND}/summary.json", "w"), indent=1, default=str)
+    commit(sorted(glob.glob(f"{OUT}/{COND}/*")), "phase 6C review: conditions 1, 2, 4, 5 reconciliations")
+    print(json.dumps(out, default=str))
+
+
 if __name__ == "__main__":
-    {"labels": labels, "completeness": completeness, "symbols": symbols, "factors": factors, "adjusted": adjusted, "validate": validate, "press": press, "manifest": manifest, "register": register, "press_text": press_text, "press_rest": press_rest, "press_scan": press_scan, "membership": membership, "validate_membership": validate_membership}[sys.argv[1]]()
+    {"labels": labels, "completeness": completeness, "symbols": symbols, "factors": factors, "adjusted": adjusted, "validate": validate, "press": press, "manifest": manifest, "register": register, "press_text": press_text, "press_rest": press_rest, "press_scan": press_scan, "membership": membership, "validate_membership": validate_membership, "conditions": conditions}[sys.argv[1]]()
