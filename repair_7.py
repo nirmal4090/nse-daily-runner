@@ -989,6 +989,13 @@ def manifest7():
     exm.to_csv(f"{OUT}/manifests/exclusion_manifest.csv", index=False, lineterminator="\n")
     lin = lineage.run_record(ld_run, res, req, os.environ.get("GITHUB_SHA", ""), "example lineage record (7-1.1): Nifty 50 2010 daily and 5-session returns")
     json.dump(lin, open(f"{OUT}/manifests/example_run_lineage.json", "w"), indent=1, default=str)
+    # files written in this same commit are hashed from the local copy, not from HF (7-1 hashed the version it was replacing)
+    for f_ in ("exclusion_manifest.csv", "example_run_lineage.json"):
+        lp, key = f"{OUT}/manifests/{f_}", f"{HFOUT}/manifests/{f_}"
+        n_ = len(pd.read_csv(lp, dtype=str, keep_default_na=False)) if f_.endswith(".csv") else None
+        bm = pd.concat([bm[bm.path != key], pd.DataFrame([{"path": key, "sha256": sha(lp), "bytes": os.path.getsize(lp), "rows": n_}])])
+    bm = bm.sort_values("path").reset_index(drop=True)
+    bm["rows"] = bm["rows"].astype("Int64")
     bm.to_csv(f"{OUT}/manifests/build_manifest.csv", index=False, lineterminator="\n")
     from research.open_items_spec import REGISTER_VERSION
     fsha = lambda name: lock["files"][C.REFERENCE_FILES[name]]["sha256"]
