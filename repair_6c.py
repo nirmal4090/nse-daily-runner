@@ -330,6 +330,7 @@ def parse_components(subject):
     return comp, "; ".join(parts)
 
 
+BON = re.compile(r"\bbon\b(?=\s*[-:.]?\s*\d+\s*:\s*\d+)", re.I)
 SPL = re.compile(r"\bspl\b(?=\s*[-:.]?\s*(?:from\s*)?(?:rs|re)\b)", re.I)
 
 
@@ -337,7 +338,7 @@ def parse_components_v2(subject):
     """Review preview only (not used by factors): 'Spl-Rs 10 To Rs 2' read as a split; bonus NCRPS/RPS (preference shares) excluded."""
     if re.search(r"bonus\s*(?:issue\s*of\s*)?(?:ncrps|ocrps|crps|rps)\b", subject, re.I):
         return {}, "bonus_debenture_or_preference_not_stage1"
-    return parse_components(SPL.sub("split", subject))
+    return parse_components(BON.sub("bonus", SPL.sub("split", subject)))
 
 
 def price_series(cm_by_symbol, symbols):
@@ -1257,7 +1258,7 @@ def conditions():
                  "years_not_identical": Y[(~Y.keys_identical_in_order) | (Y.raw_column_cells_differing != 0) | (Y.missing_raw_columns_in_adjusted != "")].year.tolist()}
     # ---- parser review found by condition 2 (preview only; factors unchanged until approved)
     st_rule = r"bonus|split|sub-?division|consolidat"
-    scope2 = sub.str.contains(st_rule, regex=True) | ca.subject.str.contains(SPL)
+    scope2 = sub.str.contains(st_rule, regex=True) | ca.subject.str.contains(SPL) | ca.subject.str.contains(BON)
     pv = ca[scope2].copy()
     pv["v1"] = [json.dumps(parse_components(x)[0], sort_keys=True) if re.search(st_rule, x, re.I) else "not_in_scope" for x in pv.subject]
     pv["v2"] = [json.dumps(parse_components_v2(x)[0], sort_keys=True) for x in pv.subject]
@@ -1278,7 +1279,9 @@ def conditions():
     for r in ch.itertuples():
         comp = json.loads(r.v2)
         f2 = math.prod(comp.values()) if comp else None
+        cur = fe[(fe.symbol == r.symbol) & (fe.ex_date == r.exd)]
         rec = {"nse_row": r.nse_row, "symbol": r.symbol, "ex_date": r.exd, "subject": r.subject, "current_parse": r.v1, "revised_parse": r.v2,
+               "current_status": cur.status.iloc[0] if len(cur) else "not_in_factor_table", "current_factor": cur.factor.iloc[0] if len(cur) else "",
                "revised_derivation": r.v2_derivation, "revised_factor": f2 if f2 else "", "boundary_result_if_revised": ""}
         if f2:
             dts, cls_ = price_series(by_sym, company_symbols(r.symbol, r.isin, sc_links, isin_syms))
@@ -1296,7 +1299,8 @@ def conditions():
         rows.append(rec)
     P = pd.DataFrame(rows)
     P.to_csv(f"{OUT}/{COND}/parser_review_preview.csv", index=False)
-    out["parser_review"] = {"records_changed": len(P), "newly_in_scope": int((P.current_parse == "not_in_scope").sum()) if len(P) else 0,
+    out["parser_review"] = {"currently_applied_and_would_be_removed": int((P.current_status.str.startswith("applied") & (P.boundary_result_if_revised != "would_apply")).sum()) if len(P) else 0,
+                            "records_changed": len(P), "newly_in_scope": int((P.current_parse == "not_in_scope").sum()) if len(P) else 0,
                             "result": P.boundary_result_if_revised.value_counts().astype(int).to_dict() if len(P) else {}}
     # ---- rejected events: is there a session within +-5 of the NSE ex-date whose move matches the ratio? (information only)
     near = []
@@ -1306,7 +1310,7 @@ def conditions():
         best = ""
         for k in range(max(1, i - 5), min(len(dts), i + 6)):
             imp = cls_[k] / cls_[k - 1] if cls_[k - 1] else 0
-            if imp > 0 and abs(math.log(imp) - math.log(float(r.factor))) <= math.log(1.10):
+            if imp > 0 and abs(math.log(imp) - math.log(float(r.factor))) < abs(math.log(float(r.factor))) / 2:
                 best = f"{dts[k]} ratio {imp:.4f}"
                 break
         near.append(best)
