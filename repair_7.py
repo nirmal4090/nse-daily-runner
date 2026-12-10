@@ -844,12 +844,12 @@ def validate7():
     diff = ba[(ba._merge != "both") | (ba.return_status_before != ba.return_status_after) |
               ~(((ba.ret_before - ba.ret_after).abs() < 1e-15) | (ba.ret_before.isna() & ba.ret_after.isna()))].copy()
     def _why(x):
-        if x._merge != "both":
+        if x["_merge"] != "both":
             return "UNEXPLAINED: row only on one side"
-        if x.return_status_before == "ok" and str(x.return_status_after).startswith("excluded:") and x.return_exclusions:
-            return "K1 exclusion " + x.return_exclusions
+        if x["return_status_before"] == "ok" and str(x["return_status_after"]).startswith("excluded:") and x["return_exclusions"]:
+            return "K1 exclusion " + x["return_exclusions"]
         return "UNEXPLAINED"
-    diff["explanation"] = [_why(x) for x in diff.itertuples()] if len(diff) else []
+    diff["explanation"] = [_why(x) for x in diff.to_dict("records")] if len(diff) else []
     os.makedirs(f"{OUT}/validation", exist_ok=True)
     diff.drop(columns="_merge").sort_values(k_).to_csv(f"{OUT}/validation/k1_q1_before_after.csv", index=False, lineterminator="\n")
     unexpl = int(diff.explanation.str.startswith("UNEXPLAINED").sum()) if len(diff) else 0

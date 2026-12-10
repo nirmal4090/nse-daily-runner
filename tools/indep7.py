@@ -51,8 +51,8 @@ def run(fetch, rev, out):
         ol, nf = (max(od) if od else None), (min(nd) if nd else None)
         overlap = sorted(od & nd)
         gap = (sidx[nf] - sidx[ol] - 1) if ol in sidx and nf in sidx else None
-        oi = sorted(set(o[o.isin.notna() & (o.isin.astype(str) != "")].isin.astype(str)))
-        ni = sorted(set(n[n.isin.notna() & (n.isin.astype(str) != "")].isin.astype(str)))
+        oi = sorted(set(o[o["isin"].notna() & (o["isin"].astype(str) != "")]["isin"].astype(str)))
+        ni = sorted(set(n[n["isin"].notna() & (n["isin"].astype(str) != "")]["isin"].astype(str)))
         try:
             line = nse_lines[int(r["nse_line"]) - 1]
         except Exception:
@@ -235,8 +235,8 @@ def run(fetch, rev, out):
         g = by_sym.get(s_)
         if g is not None:
             firsts.append({"symbol": s_, "first_obs": g.date.min(), "last_obs": g.date.max(),
-                           "isins": "|".join(sorted(set(g.isin.dropna().astype(str)) - {""})),
-                           "first_isin_date": g[g.isin.notna() & (g.isin.astype(str) != "")].date.min() if (g.isin.notna() & (g.isin.astype(str) != "")).any() else None})
+                           "isins": "|".join(sorted(set(g["isin"].dropna().astype(str)) - {""})),
+                           "first_isin_date": g[g["isin"].notna() & (g["isin"].astype(str) != "")].date.min() if (g["isin"].notna() & (g["isin"].astype(str) != "")).any() else None})
     isin_ch = [r for r in rcsv("repair/06b_audit/isin_changes_by_symbol.csv") if any(s_ in json.dumps(r) for s_ in ("SESAGOA", "SSLT", "VEDL"))]
     cont_v = [r for r in cont if r["old_symbol"] in ("SESAGOA", "SSLT", "VEDL") or r["new_symbol"] in ("SESAGOA", "SSLT", "VEDL")]
     nsec_v = [r for r in nsec if any(s_ in json.dumps(r) for s_ in ("SESAGOA", "SSLT", "VEDL"))]
