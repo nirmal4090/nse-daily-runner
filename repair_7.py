@@ -1044,5 +1044,71 @@ def manifest7():
         sys.exit(1)
 
 
+# ---------------------------------------------------------------------------------------------------------------- 7-1.1 Task 2
+def determinism7():
+    """Re-run every 7-1 task at the runner commit that produced it (dry run: nothing written to HF), from the same locked
+    inputs, and compare all published research/7-1 files. Report under research/7-1.1/determinism/."""
+    import platform, subprocess
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "tools"))
+    import determinism7 as D
+    api, rid = hf_sync.api, hf_sync.repo_id()
+    head = api.dataset_info(rid).sha
+    base = f"research/{BASE_VERSION}"
+    pub = sorted(f.path for f in api.list_repo_tree(rid, base, repo_type="dataset", recursive=True, revision=head) if getattr(f, "size", None) is not None)
+    dl = lambda p_: retry(hf_hub_download, rid, p_, repo_type="dataset", token=api.token, revision=head, cache_dir="/tmp/r7det_pub")
+    lock = json.load(open(dl(f"{base}/manifests/input_lock.json")))
+    rec = {"open_items": json.load(open(dl(f"{base}/open_items/summary.json"))).get("runner_commit"),
+           "pin": lock.get("runner_commit"),
+           "build": None,
+           "validate7": json.load(open(dl(f"{base}/validation/phase7_tests_summary.json"))).get("runner_commit"),
+           "manifest7": json.load(open(dl(f"{base}/manifests/build_manifest.json"))).get("runner_commit")}
+    # build_report.json records no commit: GitHub run 48647706767 (the build whose outputs were published) ran at 7c1fdf5
+    rec["build"] = subprocess.check_output(["git", "rev-parse", "7c1fdf5"], text=True).strip()
+    env_orig = json.load(open(dl(f"{base}/manifests/build_manifest.json")))
+    rows, runs = [], []
+    produced = {}
+    for task in ("open_items", "pin", "build", "validate7", "manifest7"):
+        c = rec[task]
+        wt, scratch = f"/tmp/wt_{task}", f"/tmp/det_{task}"
+        subprocess.run(["git", "worktree", "add", "--detach", wt, c], check=True, capture_output=True)
+        t0 = time.time()
+        pr = subprocess.run([sys.executable, os.path.abspath("tools/dryrun_task.py"), wt, task, scratch, lock["hf_revision"]],
+                            capture_output=True, text=True)
+        runs.append({"task": task, "runner_commit": c, "exit_code": pr.returncode, "seconds": round(time.time() - t0),
+                     "stderr_tail": pr.stderr[-600:] if pr.returncode else ""})
+        print(json.dumps({"task": task, "commit": c[:7], "exit": pr.returncode, "seconds": round(time.time() - t0)}))
+        for root_, _, fs in os.walk(f"{scratch}/r7"):
+            for f in fs:
+                rel = os.path.relpath(os.path.join(root_, f), f"{scratch}/r7")
+                produced[rel] = (task, os.path.join(root_, f))
+    for p_ in pub:
+        rel = p_[len(base) + 1:]
+        if rel not in produced:
+            rows.append({"file": rel, "cause": "NOT_REBUILT", "byte_identical": False})
+            continue
+        task, newp = produced[rel]
+        r = D.compare(rel, dl(p_), newp)
+        r["task"], r["runner_commit"] = task, rec[task]
+        rows.append(r)
+    extra = sorted(set(produced) - {p_[len(base) + 1:] for p_ in pub})
+    rep = pd.DataFrame(rows)
+    os.makedirs(f"{OUT}/determinism", exist_ok=True)
+    rep.to_csv(f"{OUT}/determinism/determinism_report.csv", index=False, lineterminator="\n")
+    summ = {"base_version": BASE_VERSION, "files_published": len(pub), "files_compared": int((rep.cause != "NOT_REBUILT").sum()),
+            "byte_identical": int(rep.byte_identical.fillna(False).sum()),
+            "logical_equal": int(rep.get("logical_equal", pd.Series(dtype=bool)).fillna(False).astype(bool).sum()),
+            "by_cause": {k: int(v) for k, v in rep.cause.value_counts().items()}, "unexplained": rep[rep.cause.astype(str).str.contains("UNEXPLAINED|NOT_REBUILT")].file.tolist(),
+            "rebuilt_not_published": extra, "runs": runs, "commits": rec, "hf_revision_inputs": lock["hf_revision"], "hf_head_at_compare": head,
+            "environment_rebuild": {"python": platform.python_version(), "pandas": pd.__version__, "pyarrow": __import__("pyarrow").__version__,
+                                    "runner": os.environ.get("RUNNER_OS", ""), "image": os.environ.get("ImageOS", "") + " " + os.environ.get("ImageVersion", "")},
+            "environment_original": {k: env_orig.get(k) for k in ("python", "pandas", "pyarrow")},
+            "volatile_declared": {**D.VOLATILE_JSON, **{f"{k}:{c}": v for k, cols in D.VOLATILE_COLS.items() for c, v in cols.items()}}}
+    json.dump(summ, open(f"{OUT}/determinism/determinism_summary.json", "w"), indent=1)
+    _commit([f"{OUT}/determinism/determinism_report.csv", f"{OUT}/determinism/determinism_summary.json"],
+            f"phase 7 ({RESEARCH_VERSION}): determinism re-run of all {BASE_VERSION} outputs")
+    print(json.dumps({k: summ[k] for k in ("files_published", "files_compared", "byte_identical", "logical_equal", "by_cause")}))
+    print(json.dumps({"unexplained": len(summ["unexplained"]), "rebuilt_not_published": len(extra)}))
+
+
 if __name__ == "__main__":
-    {"open_items": open_items, "pin": pin, "pin_derived": pin_derived, "build": build, "validate7": validate7, "manifest7": manifest7}[sys.argv[1]]()
+    {"open_items": open_items, "pin": pin, "pin_derived": pin_derived, "build": build, "validate7": validate7, "manifest7": manifest7, "determinism7": determinism7}[sys.argv[1]]()
