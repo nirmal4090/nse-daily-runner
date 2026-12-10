@@ -593,7 +593,7 @@ def validate():
             if len(nums) >= 2:
                 k["fv"] = float(nums[1]) / float(nums[0])
         return k
-    mism = 0
+    mism, mism_detail, mism_flags = 0, [], Counter()
     for r in fe:
         if r["parse_status"] == "parsed":
             kk = defaultdict(set)
@@ -602,7 +602,19 @@ def validate():
                     kk[k_].add(round(v_, 8))
             ok = all(len(v) == 1 for v in kk.values()) and kk and abs(math.prod(next(iter(v)) for v in kk.values()) - float(r["factor"])) < 1e-6
             mism += not ok
+            if not ok:
+                t_ = r["nse_subject"].lower()
+                mism_detail.append({"symbol": r["symbol"], "ex_date": r["ex_date"], "subject": r["nse_subject"], "factor": r["factor"],
+                                    "independent": {k_: sorted(v) for k_, v in kk.items()}})
+                for flag, cond in (("independent_empty", not kk), ("independent_multiple_values", any(len(v) > 1 for v in kk.values())),
+                                   ("has_spl", bool(re.search(r"\bspl", t_))), ("has_bon_abbrev", bool(re.search(r"\bbon\b", t_))),
+                                   ("has_bonus_word", "bonus" in t_), ("has_split_word", bool(re.search(r"split|sub-?div|consolidat", t_))),
+                                   ("has_non_equity_word", bool(re.search(r"deb|preference|ncrps|\brps\b|\bncd|warrant|redeemable", t_))),
+                                   ("multiple_nse_records", " || " in t_), ("before_2011", r["ex_date"] < "2011")):
+                    mism_flags[flag] += bool(cond)
     check("factors_reparsed_independently", mism == 0, mism)
+    res["reparse_mismatch_flag_counts"] = dict(mism_flags)
+    mismatch_detail_private = mism_detail      # written to HF only (validation_detail.json), never printed
     cm = load_cm(local, ("date", "symbol", "series", "close", "volume"))
     cm = cm[cm.series.isin(["EQ", "BE", "BZ", "SM", "ST"])]
     pri = {"EQ": 0, "BE": 1, "BZ": 2, "SM": 3, "ST": 4}
@@ -661,7 +673,8 @@ def validate():
     res["failures"], res["all_passed"] = fails, not fails
     os.makedirs(OUT, exist_ok=True)
     json.dump(res, open(f"{OUT}/validation.json", "w"), indent=1)
-    commit([f"{OUT}/validation.json"], "phase 6C: independent validation")
+    json.dump({"reparse_mismatch_detail": mismatch_detail_private}, open(f"{OUT}/validation_detail.json", "w"), indent=1)
+    commit([f"{OUT}/validation.json", f"{OUT}/validation_detail.json"], "phase 6C: independent validation")
     print(json.dumps(res))
     if fails:
         sys.exit(1)
@@ -1443,8 +1456,8 @@ def factor_diff():
         "ca_records_processed": len(cls), "classification_changed": int((cls.changed == "True").sum()),
         "applied_before": int((old.applied == "True").sum()), "applied_after": int(len(ap)),
         "added": int((D.change == "added").sum()), "removed": int((D.change == "removed").sum()), "changed": int((D.change == "changed").sum()),
-        "removed_list": D[D.change == "removed"][k].astype(str).agg(" ".join, axis=1).tolist(),
-        "changed_list": D[D.change == "changed"][k].astype(str).agg(" ".join, axis=1).tolist(),
+        "removed_list": [f"{a} {b}" for a, b in D[D.change == "removed"][k].itertuples(index=False)],
+        "changed_list": [f"{a} {b}" for a, b in D[D.change == "changed"][k].itertuples(index=False)],
         "added_text_verified_verbatim": int((D.nse_text_verbatim_in_original_api_files == True).sum()),
         "boundary_rejected_before": int(old.status.str.startswith("not_applied:boundary_inconsistent").sum()),
         "boundary_rejected_after": int(new.status.str.startswith("not_applied:boundary_inconsistent").sum()),
@@ -1458,7 +1471,7 @@ def factor_diff():
     }
     json.dump(summ, open(f"{OUT}/parser_v2/summary.json", "w"), indent=1, default=str)
     commit(sorted(glob.glob(f"{OUT}/parser_v2/*")), "phase 6C: parser v2 before/after reconciliation")
-    print(json.dumps({x: v for x, v in summ.items() if not x.endswith("_list")}, default=str))
+    print(json.dumps({x: v for x, v in summ.items() if not x.endswith("_list") and x != "status_after"}, default=str))
 
 
 if __name__ == "__main__":
