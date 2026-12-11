@@ -505,14 +505,14 @@ ITEMS = [
 
     # ------------------------------------------------------------------ F&O
     dict(issue_id="OI-FO-001", legacy=["P6-lot_derived_unverified"], phase_origin="6A", dataset="reference/lot_sizes", issue_category="derived_unverified",
-         description="Lot sizes before 2024-07 (and 7 later contracts) are derived from OI multiples, not published by NSE. 7-1.2 evidence: 20,224 dated comparisons with 44 archived NSE fo_mktlots files agree in 20,167 and disagree in 57 (27 contracts, 17 symbols), listed with causes in fo_reference/lot_discrepancies.csv; the 7,090 published rows (2024-07-08 onward) have no dated NSE file to compare with.",
+         description="Lot sizes before 2024-07 (and 7 later contracts) are derived from OI multiples, not published by NSE. 7-1.2 evidence: archived NSE fo_mktlots files (Wayback) fetched in four runs (7-1.1 and three 7-1.2 runs; 92 distinct captures; frozen union in repair/phase7_1_2_review/lot_size_vs_nse_files_union.csv) disagree with the stored lot in 87 dated comparisons (35 contracts, 23 symbols), listed with causes in fo_reference/lot_discrepancies.csv. 75 rest on a capture whose date was verified (Wayback can serve a capture other than the one requested; 3 of 57 requests were redirected); 12 come only from earlier runs that did not record the served capture and are flagged archive_content_date_uncertain. The 7,090 published rows (2024-07-08 onward) have no dated NSE file to compare with.",
          root_cause="No NSE historical lot source in the dataset.", affected_date_end="2024-07-05", affected_fields="lot_size",
          sel=[dict(file=REF + "lot_sizes_labelled.csv", where={"verification_status": "derived_unverified"}, date="from_date", symbol="symbol", contract=["expiry", "instrument"])],
          expect=102088, current_status="ACCEPTED_LIMITATION", materiality="HIGH",
          materiality_reason="Rupee P&L, margin and position sizing scale with the lot; a wrong lot scales every result.",
          affected_research_types=[PNL, FUT, OPT], required_loader_action="FLAG_ROWS;RESTRICT",
          exclusion_policy="lot_size_status=derived_unverified; P&L/position-sizing research before 2024-07 returns RESTRICTED. Today's lot is never used for history.",
-         resolution_criteria="NSE historical lot circulars or files, reconciled per contract; each of the 57 dated discrepancies explained by an NSE circular before any stored value changes.", resolution_evidence=None,
+         resolution_criteria="NSE historical lot circulars or files, reconciled per contract; each dated discrepancy in fo_reference/lot_discrepancies.csv explained by an NSE circular before any stored value changes.", resolution_evidence=None,
          reviewed_by="Nirmal (6A decision 3)", review_date="2026-12-09", created_at="2026-12-09"),
 
     dict(issue_id="OI-FO-002", legacy=[], phase_origin="6B", dataset="fo_unified", issue_category="eligibility",

@@ -1454,7 +1454,7 @@ EXPECTED_712_CHANGES = {
 NEW_712_FILES = {
     "universe/absence_evidence.csv": "new: corroborating NSE evidence for absent_unknown rows (statuses unchanged)",
     "universe/spell_end_evidence.csv": "new: NSE suspension-list evidence at spell ends (statuses unchanged)",
-    "fo_reference/lot_discrepancies.csv": "new: 57 lot discrepancies with cause class (lot values unchanged)",
+    "fo_reference/lot_discrepancies.csv": "new: dated lot discrepancies (union of all archive runs) with cause class (lot values unchanged)",
     "corporate_actions/factor_links_outside_continuity.csv": "new: 6C-2 symbols scaled through a shared ISIN only",
     "validation/k1_table_7-1.1_vs_7-1.2.csv": "new: row-level K1 table difference",
 }
