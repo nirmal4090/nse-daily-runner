@@ -80,7 +80,7 @@ ITEMS = [
          expect=24, current_status="OPEN", materiality="HIGH",
          materiality_reason="A real split or bonus left unapplied puts a false jump into the adjusted series; a wrong one applied would create one. Either way returns across these ex-dates are unreliable.",
          affected_research_types=[XS, TS, EV], required_loader_action="FLAG_ROWS;EXCLUDE_RETURNS",
-         exclusion_policy=K1 + "every daily return of the event symbol and its approved-continuity symbols (all EQ/BE/BZ series) whose interval contains the ex-session is excluded and listed in the exclusion manifest. Prices are kept.",
+         exclusion_policy=K1 + "every daily return of the event symbol and its approved-continuity symbols (all EQ/BE/BZ series) whose interval contains the ex-session is excluded and listed in the exclusion manifest; under K1-2 also apply_symbols that share the event ISIN where that exact ISIN is on the symbol's CM rows on both sides of the event (shared_isin_not_continuous); unverified shared ISINs are warned, not propagated. Prices are kept.",
          resolution_criteria="Per-event evidence (NSE circular, second price source) explaining the ex-date move; any change is a new adjustment version. The 35% threshold is not relaxed.",
          resolution_evidence=None, reviewed_by="Nirmal (6C parser review)", review_date="2026-12-10", created_at="2026-12-10"),
 
@@ -799,7 +799,7 @@ ITEMS = [
          current_status="UNDER_REVIEW", materiality="MEDIUM",
          materiality_reason="The one daily return of STAMPEDE across the bonus ex-date is excluded only under K1-2; the mapping itself is not established.",
          affected_research_types=[XS, TS, EV], required_loader_action="EXCLUDE_RETURNS;WARN",
-         exclusion_policy="Mapping not established; histories not joined; factor not applied. K1-2 excludes the STAMPEDE return across 2017-01-10 (mapping_status isin_shared_in_cm_continuity_not_approved).",
+         exclusion_policy="Mapping not established; histories not joined; factor not applied. K1-2 (approved by Nirmal 2026-12-11) excludes the STAMPEDE return across 2017-01-10: STAMPEDE's CM rows on 2017-01-09 and 2017-01-10 carry exactly the event ISIN INE224E01028 (mapping_status shared_isin_not_continuous, never linked).",
          resolution_criteria="NSE or company evidence of the bonus and of the STAMPEDE-GATECH identity on 2017-01-10, then a continuity decision; any factor change is a new adjustment version.",
          resolution_evidence=None, reviewed_by=None, review_date=None, created_at=N72,
          next_action="Owner: Nirmal. Decide the STAMPEDE-GATECH link (continuity) with NSE/company evidence."),

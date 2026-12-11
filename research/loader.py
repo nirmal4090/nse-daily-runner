@@ -327,8 +327,28 @@ class ResearchLoader:
             fpath, cpath = C.REFERENCE_FILES["adjustment_factors"], C.REFERENCE_FILES["candidate_unrecorded_ca"]
             fa, cand, cont = self.table("adjustment_factors"), self.table("candidate_unrecorded_ca"), self.table("symbol_continuity")
             self._cache["k1_events"] = pit.return_exclusion_events(fa, cand, cont, self.lock["files"][fpath]["sha256"],
-                                                                   self.lock["files"][cpath]["sha256"], fpath, cpath)
+                                                                   self.lock["files"][cpath]["sha256"], fpath, cpath,
+                                                                   isin_obs=self.k1_isin_observations())
         return self._cache["k1_events"]
+
+    def k1_isin_observations(self):
+        """K1-2 identity evidence: locked CM rows (date, symbol, series, isin) of the symbols 6C-2 joined to a K1 factor event
+        through the event ISIN, for the event year and the years either side (hash-checked like every CM read)."""
+        if "k1_isin_obs" not in self._cache:
+            from . import pit
+            cands = pit.shared_isin_candidates(self.table("adjustment_factors"), self.table("symbol_continuity"))
+            syms = {c[0] for c in cands}
+            years = sorted({y for c in cands for y in (int(c[1][:4]) - 1, int(c[1][:4]), int(c[1][:4]) + 1)}
+                           & set(C.DATASETS["cm"]["years"]))
+            parts = []
+            for y in years:
+                if C.DATASETS["cm"]["pattern"].format(year=y) not in self.lock["files"]:
+                    continue
+                d = self._parquet("cm", y, ["date", "symbol", "series", "isin"])
+                parts.append(d[d.symbol.isin(syms)])
+            self._cache["k1_isin_obs"] = (pd.concat(parts, ignore_index=True) if parts
+                                          else pd.DataFrame(columns=["date", "symbol", "series", "isin"]))
+        return self._cache["k1_isin_obs"]
 
     def returns(self, start=None, end=None, series=C.DEFAULT_SERIES, symbols=None, price_col="adjusted_close", universe=None):
         """Close-to-close returns with every K1 exclusion applied (no opt-out). universe: optional set of (date, symbol)
@@ -360,12 +380,15 @@ class ResearchLoader:
             for e in cand.itertuples():
                 if e.event_id in applied:
                     continue
-                why = ("mapping_unestablished" if e.mapping_status == "mapping_unestablished"
+                why = (e.mapping_status if e.mapping_status not in pit.APPLYING_MAPPINGS
                        else "no_returned_interval_contains_event (first observation in window, series not requested, or no row)")
                 log.append({"event_id": e.event_id, "issue_id": e.issue_id, "symbol": e.symbol, "series": e.series, "event_date": e.event_date,
                             "previous_observation_date": None, "return_end_date": None, "status": "not_applied", "reason": why})
                 if e.mapping_status == "mapping_unestablished":
                     self.warn(e.issue_id, f"exclusion for {e.symbol} not applied: symbol mapping to {e.event_symbol} not established", event_id=e.event_id)
+                elif e.mapping_status.startswith(pit.SHARED_ISIN_UNVERIFIED):
+                    self.warn(e.issue_id, f"exclusion for {e.symbol} not applied: shared ISIN with {e.event_symbol} not historically "
+                              f"verified ({e.mapping_status.split(':', 1)[1]}); {e.mapping_evidence}", event_id=e.event_id)
         for iss in sorted({x["issue_id"] for x in log if x["status"] == "applied"}):
             k = [f"{x['symbol']}|{x['series']}|{x['previous_observation_date']}..{x['return_end_date']}" for x in log
                  if x["status"] == "applied" and x["issue_id"] == iss]

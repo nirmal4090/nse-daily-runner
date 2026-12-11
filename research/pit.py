@@ -2,6 +2,7 @@
 Nothing here fills, interpolates or invents a date or value: unknown stays unknown and is labelled.
 """
 import json
+import re
 import numpy as np
 import pandas as pd
 
@@ -266,8 +267,8 @@ def returns(px, sessions, price_col="adjusted_close", excluded_event_dates=None,
 
 def interval_hits(r, events):
     """(return row, event) pairs where the event date lies in the return interval (prev_date, date] of the same symbol
-    and series ('*' = any series). Events whose symbol mapping is not established are never applied."""
-    ev = events[events.mapping_status != "mapping_unestablished"][["event_id", "issue_id", "symbol", "series", "event_date"]]
+    and series ('*' = any series). Only events whose mapping is in APPLYING_MAPPINGS are applied."""
+    ev = events[events.mapping_status.isin(APPLYING_MAPPINGS)][["event_id", "issue_id", "symbol", "series", "event_date"]]
     rr = pd.DataFrame({"_row": r.index, "symbol": r.symbol.values, "rseries": r.series.values, "date": r.date.values,
                        "prev_date": r.prev_date.values})
     rr = rr[rr.symbol.isin(set(ev.symbol)) & rr.prev_date.notna()]
@@ -336,10 +337,64 @@ def eligibility_spells(fut_dates, sessions, max_gap=0):
 
 
 # ============================================================================================ 7C K1 return exclusions
-# K1-2 (7-1.2): factor events also exclude returns of apply_symbols that 6C-2 joined to the event through a shared CM ISIN
-# while symbol continuity does not approve the link. Histories are still never joined; only the return is excluded.
-K1_ISIN_SHARED_APPLIES = True
-K1_RULE_VERSION = "K1-2" if K1_ISIN_SHARED_APPLIES else "K1-1"
+# K1 rule versions. K1-1 (7-1.1): factor events exclude returns of the event symbol and of symbols linked to it by approved
+# continuity. K1-2 (7-1.2, approved by Nirmal 2026-12-11): also of an apply_symbol that 6C-2 joined to the event through a
+# shared CM ISIN, when that exact ISIN is historically valid for the symbol at the event (its CM rows on the last observation
+# before and the first observation on/after the event date carry exactly the event ISIN). Mapping status
+# shared_isin_not_continuous; histories are never joined. If validity cannot be established the exclusion is not propagated
+# and a warning is recorded. There is no user option: the loader always uses K1_RULE_VERSION; K1-1 is kept only so the
+# two rules can be reconciled on the same inputs.
+K1_RULES = ("K1-1", "K1-2")
+K1_RULE_VERSION = "K1-2"
+SHARED_ISIN_VALID = "shared_isin_not_continuous"
+SHARED_ISIN_UNVERIFIED = "shared_isin_unverified"          # prefix; the reason follows after ':'
+APPLYING_MAPPINGS = ("event_symbol", "linked_by_approved_continuity", SHARED_ISIN_VALID)
+ISIN_RX = re.compile(r"^IN[A-Z0-9]{9}[0-9]$")
+
+
+def shared_isin_validity(symbol, event_date, isin, isin_obs):
+    """(mapping_status, evidence) for a symbol that 6C-2 joined to a factor event only through the event ISIN.
+    isin_obs: date, symbol, isin rows of the CM file (any series). Valid only when the event ISIN is an exact 12-character
+    ISIN and the symbol's CM rows carry exactly that ISIN (and no other) on its last observation before the event date and
+    on its first observation on/after it."""
+    isin = str(isin or "").strip()
+    if not ISIN_RX.match(isin):
+        return f"{SHARED_ISIN_UNVERIFIED}:event_isin_not_exact", f"event ISIN '{isin}' is not a 12-character ISIN"
+    if isin_obs is None:
+        return f"{SHARED_ISIN_UNVERIFIED}:no_cm_isin_evidence", "CM ISIN observations not available"
+    o = isin_obs[isin_obs.symbol == symbol]
+    before, after = o[o.date < event_date], o[o.date >= event_date]
+    if before.empty or after.empty:
+        return (f"{SHARED_ISIN_UNVERIFIED}:no_observation_around_event",
+                f"{symbol}: CM rows before {event_date}: {len(before)}, on/after: {len(after)} (in the years read)")
+    days = []
+    for d in (before.date.max(), after.date.min()):
+        vals = sorted({str(x).strip() for x in o[o.date == d]["isin"].fillna("")})
+        days.append((d, vals))
+    ev = "; ".join(f"{symbol} CM ISIN on {d}: {'|'.join(v) or '(empty)'}" for d, v in days)
+    if any(v == [""] or not [x for x in v if x] for d, v in days):
+        return f"{SHARED_ISIN_UNVERIFIED}:isin_missing_in_cm", ev
+    if all(v == [isin] for d, v in days):
+        return SHARED_ISIN_VALID, ev + f"; equals event ISIN {isin}"
+    return f"{SHARED_ISIN_UNVERIFIED}:isin_differs_at_event", ev + f"; event ISIN {isin}"
+
+
+def shared_isin_candidates(factors, continuity):
+    """(symbol, event_date, isin) for every K1 factor event whose apply_symbols hold a symbol not linked by approved continuity
+    while the factor row has an ISIN: the symbols whose CM ISIN history K1-2 must read."""
+    root = linked_root(continuity)
+    out = []
+    for issue, pat, why in K1_FACTOR_ISSUES:
+        for r in factors[factors.status.astype(str).str.contains(pat, regex=True)].to_dict("records"):
+            if not str(r.get("isin") or "").strip():
+                continue
+            ev_date = str(r.get("ex_session") or "") or str(r["ex_date"])
+            for sym in str(r.get("apply_symbols") or "").split("|"):
+                if sym and sym != r["symbol"] and root(sym) != root(r["symbol"]):
+                    out.append((sym, ev_date, str(r["isin"]).strip()))
+    return sorted(set(out))
+
+
 # (issue, factor-table status pattern, reason) -- the selectors are the register's own selectors for these issues
 K1_FACTOR_ISSUES = (
     ("OI-CA-002", r"^not_applied:held_pending_review", "held_event"),
@@ -350,7 +405,9 @@ K1_FACTOR_ISSUES = (
 K1_RULE = ("A daily close-to-close return is excluded when its interval (previous observation, this observation] contains the "
            "event date for the same symbol. Factor-table events (held, boundary-rejected, unparsed) apply to every requested series "
            "of the event symbol and of the other symbols in its apply_symbols: those linked by approved continuity and (K1-2) those "
-           "6C-2 joined through a shared CM ISIN; histories are never joined; event date = ex_session, or "
+           "6C-2 joined through a shared CM ISIN that is historically valid for the symbol at the event (exact ISIN on its CM rows "
+           "on the last observation before and the first on/after the event; mapping shared_isin_not_continuous; otherwise not "
+           "propagated and warned); histories are never joined; event date = ex_session, or "
            "ex_date where no ex_session exists. Candidate unrecorded events (OI-CA-009) apply only to the registered symbol and "
            "series; event date = the candidate date. Multi-session returns are unusable when any component is excluded. "
            "Prices are never changed or removed.")
@@ -376,8 +433,12 @@ def linked_root(continuity):
 
 def return_exclusion_events(factors, candidates, continuity, factors_sha=None, candidates_sha=None,
                             factors_path="repair/06c/adjustment_factors.csv",
-                            candidates_path="repair/06c/candidate_unrecorded_corporate_actions.csv"):
-    """K1 event list (one row per event x affected symbol). Deterministic: sorted, ids built from content."""
+                            candidates_path="repair/06c/candidate_unrecorded_corporate_actions.csv", rule=None, isin_obs=None):
+    """K1 event list (one row per event x affected symbol). Deterministic: sorted, ids built from content.
+    rule: K1_RULE_VERSION unless reconciling rules. isin_obs: CM (date, symbol, isin) rows for shared_isin_candidates()."""
+    rule = rule or K1_RULE_VERSION
+    if rule not in K1_RULES:
+        raise ValueError(f"unknown K1 rule {rule}")
     root = linked_root(continuity)
     rows = []
     for issue, pat, why in K1_FACTOR_ISSUES:
@@ -387,19 +448,20 @@ def return_exclusion_events(factors, candidates, continuity, factors_sha=None, c
             ev_date = exs or str(r["ex_date"])
             syms = [x for x in str(r.get("apply_symbols") or r["symbol"]).split("|") if x]
             for sym in sorted(set(syms) | {r["symbol"]}):
+                mev = ""
                 if sym == r["symbol"]:
                     ms = "event_symbol"
                 elif root(sym) == root(r["symbol"]):
                     ms = "linked_by_approved_continuity"
-                elif K1_ISIN_SHARED_APPLIES and str(r.get("isin") or "").strip():
-                    ms = "isin_shared_in_cm_continuity_not_approved"
+                elif rule == "K1-2" and str(r.get("isin") or "").strip():
+                    ms, mev = shared_isin_validity(sym, ev_date, r.get("isin"), isin_obs)
                 else:
                     ms = "mapping_unestablished"
                 subj = str(r.get("nse_subject") or "").strip()
                 rows.append({"issue_id": issue, "event_symbol": r["symbol"], "symbol": sym, "series": "*", "event_date": ev_date,
                              "event_date_basis": "ex_session" if exs else "ex_date (no ex_session recorded)",
                              "exclusion_reason": f"{why}:{r['status']}", "classification": "nse_recorded_event_not_applied",
-                             "mapping_status": ms,
+                             "mapping_status": ms, "mapping_evidence": mev,
                              "source_evidence": f"{factors_path}: {r['symbol']} ex_date {r['ex_date']} '{subj}' status {r['status']}",
                              "source_file": factors_path, "source_hash": factors_sha})
     if candidates is not None and len(candidates):
@@ -408,13 +470,14 @@ def return_exclusion_events(factors, candidates, continuity, factors_sha=None, c
                          "event_date": str(r["date"])[:10], "event_date_basis": "candidate date (session of the ratio-like close)",
                          "exclusion_reason": f"candidate_unrecorded_ca:{r.get('pattern', '')}|{r.get('outcome', '')}",
                          "classification": "candidate_unresolved_not_a_confirmed_corporate_action", "mapping_status": "event_symbol",
+                         "mapping_evidence": "",
                          "source_evidence": f"{candidates_path}: {r['symbol']} {r['series']} {str(r['date'])[:10]} {r.get('pattern', '')}",
                          "source_file": candidates_path, "source_hash": candidates_sha})
     cols = ["event_id", "issue_id", "event_symbol", "symbol", "series", "event_date", "event_date_basis", "exclusion_reason",
-            "classification", "mapping_status", "source_evidence", "source_file", "source_hash", "exclusion_rule_version"]
+            "classification", "mapping_status", "mapping_evidence", "source_evidence", "source_file", "source_hash", "exclusion_rule_version"]
     ev = pd.DataFrame(rows, columns=[c for c in cols if c not in ("event_id", "exclusion_rule_version")])
     ev["event_id"] = ("K1:" + ev.issue_id + ":" + ev.event_symbol + ":" + ev.event_date + ":" + ev.symbol + ":" + ev.series.str.replace("*", "ALL", regex=False))
-    ev["exclusion_rule_version"] = K1_RULE_VERSION
+    ev["exclusion_rule_version"] = rule
     ev = ev.drop_duplicates("event_id").sort_values(["issue_id", "event_date", "event_symbol", "symbol", "series"]).reset_index(drop=True)
     return ev[cols]
 
@@ -424,6 +487,8 @@ def return_exclusion_table(events, obs, sessions, security_ids=None):
     the event. obs: date, symbol, series (the rows research returns are computed from). Every event appears at least
     once; an event with no spanning return is listed with applies=False and the reason."""
     s_idx = {d: i for i, d in enumerate(sessions)}
+    if "mapping_evidence" not in events.columns:
+        events = events.assign(mapping_evidence="")
     o = obs[obs.symbol.isin(set(events.symbol))].sort_values(["symbol", "series", "date"])
     dates = {k: g.date.values for k, g in o.groupby(["symbol", "series"])}
     by_sym = {}
@@ -441,10 +506,13 @@ def return_exclusion_table(events, obs, sessions, security_ids=None):
             if i == 0 or i >= len(d):
                 continue
             prev, end = str(d[i - 1]), str(d[i])
-            ok = e["mapping_status"] != "mapping_unestablished"
+            ok = e["mapping_status"] in APPLYING_MAPPINGS
+            why_not = None if ok else (
+                "mapping_unestablished: symbol not linked to the event symbol by approved continuity" if e["mapping_status"] == "mapping_unestablished"
+                else f"{e['mapping_status']}: shared ISIN not historically verified for this symbol; exclusion not propagated")
             out.append({**e, "series_matched": se, "previous_observation_date": prev, "return_end_date": end,
                         "gap_sessions": (s_idx[end] - s_idx[prev] - 1) if prev in s_idx and end in s_idx else None,
-                        "applies": ok, "not_applied_reason": None if ok else "mapping_unestablished: symbol not linked to the event symbol by approved continuity"})
+                        "applies": ok, "not_applied_reason": why_not})
             hit = True
         if not hit:
             have = by_sym.get(e["symbol"])
@@ -460,7 +528,7 @@ def return_exclusion_table(events, obs, sessions, security_ids=None):
     t["security_id"] = t.symbol.map(security_ids) if security_ids is not None else None
     cols = ["exclusion_id", "event_id", "issue_id", "symbol", "security_id", "series", "event_symbol", "event_date", "event_date_basis",
             "previous_observation_date", "return_end_date", "gap_sessions", "applies", "not_applied_reason", "exclusion_reason",
-            "classification", "mapping_status", "source_evidence", "source_file", "source_hash", "exclusion_rule_version"]
+            "classification", "mapping_status", "mapping_evidence", "source_evidence", "source_file", "source_hash", "exclusion_rule_version"]
     return t[cols].sort_values(["issue_id", "event_date", "symbol", "series"]).reset_index(drop=True)
 
 

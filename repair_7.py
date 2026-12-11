@@ -487,6 +487,26 @@ def build():
                                    "mapping_status": {k: int(v) for k, v in k1ev.mapping_status.value_counts().items()},
                                    "series_in_table": {k: int(v) for k, v in k1.series.astype(str).value_counts().items()},
                                    "rule": pit.K1_RULE}
+    # ---------------- K1-1 vs K1-2 reconciliation on the same locked inputs (K1-1 kept for comparison only)
+    fa_, cand_, cont_ = ld.table("adjustment_factors"), ld.table("candidate_unrecorded_ca"), ld.table("symbol_continuity")
+    fpath_, cpath_ = C.REFERENCE_FILES["adjustment_factors"], C.REFERENCE_FILES["candidate_unrecorded_ca"]
+    k1ev_1 = pit.return_exclusion_events(fa_, cand_, cont_, ld.lock["files"][fpath_]["sha256"], ld.lock["files"][cpath_]["sha256"],
+                                         fpath_, cpath_, rule="K1-1", isin_obs=ld.k1_isin_observations())
+    k1_1 = pit.return_exclusion_table(k1ev_1, obs_q, sessions, dict(zip(sm.symbol, sm.security_id)))
+    key_ = ["event_id", "series", "previous_observation_date", "return_end_date"]
+    rec_ = k1_1[key_ + ["symbol", "applies", "mapping_status"]].merge(
+        k1[key_ + ["symbol", "applies", "mapping_status", "mapping_evidence", "event_symbol", "event_date", "issue_id", "exclusion_id"]],
+        on=key_ + ["symbol"], how="outer", suffixes=("_k1_1", "_k1_2"), indicator=True)
+    a1_ = rec_.applies_k1_1.fillna(False).astype(bool)
+    a2_ = rec_.applies_k1_2.fillna(False).astype(bool)
+    rec_["change"] = np.select([a2_ & ~a1_, a1_ & ~a2_, a1_ & a2_], ["newly_excluded_under_K1-2", "excluded_only_under_K1-1", "excluded_under_both"],
+                               "excluded_under_neither")
+    files.append(_write(rec_.drop(columns="_merge"), "returns/k1_rule_reconciliation.csv"))
+    sv = k1ev[k1ev.mapping_status.str.startswith(("shared_isin", "mapping_unestablished")) & (k1ev.symbol != k1ev.event_symbol)]
+    files.append(_write(sv, "returns/k1_shared_isin_validity.csv"))
+    rep["k1_rule_reconciliation"] = {"rows": len(rec_), "by_change": {k: int(v) for k, v in rec_.change.value_counts().items()},
+                                     "newly_excluded": rec_[rec_.change == "newly_excluded_under_K1-2"].exclusion_id.tolist(),
+                                     "shared_isin_status": {k: int(v) for k, v in sv.mapping_status.value_counts().items()}}
 
     # ---------------- 7-1.2 factor links outside approved continuity (OI-CA-014); factors unchanged
     ufl = pit.unapproved_factor_links(ld.table("adjustment_factors"), cont)
@@ -989,10 +1009,12 @@ def _validate712(t, lock, fetch, ack, k1, rd, L, C, pit):
     st = rr[(rr.series == "EQ") & (rr.prev_date < "2017-01-10") & (rr.date >= "2017-01-10")]
     ev = lg.return_exclusion_events()
     ms = ev[(ev.event_symbol == "GATECH") & (ev.symbol == "STAMPEDE")].mapping_status.tolist()
+    mev = ev[(ev.event_symbol == "GATECH") & (ev.symbol == "STAMPEDE")].mapping_evidence.tolist()
     t.add("V12-04 K1-2 excludes the STAMPEDE return across 2017-01-10 without joining histories", "v712",
-          "excluded:OI-CA-003; mapping isin_shared_in_cm_continuity_not_approved; GATECH has no 2017 rows",
-          f"{st.return_status.tolist()} {ms}; GATECH rows in 2017: {int(((px.symbol == 'GATECH') & (px.date < '2018-01-01')).sum())}",
-          len(st) == 1 and st.return_status.iloc[0] == "excluded:OI-CA-003" and ms == ["isin_shared_in_cm_continuity_not_approved"]
+          "excluded:OI-CA-003; mapping shared_isin_not_continuous; STAMPEDE CM ISIN = INE224E01028 on both sides of the event; GATECH has no 2017 rows",
+          f"{st.return_status.tolist()} {ms} {mev}; GATECH rows in 2017: {int(((px.symbol == 'GATECH') & (px.date < '2018-01-01')).sum())}",
+          len(st) == 1 and st.return_status.iloc[0] == "excluded:OI-CA-003" and ms == ["shared_isin_not_continuous"]
+          and mev and mev[0].count("INE224E01028") >= 3
           and not ((px.symbol == "GATECH") & (px.date < "2018-01-01")).any(), "loader.returns + return_exclusion_events", "CRITICAL")
     # V12-05 K1 symbol set = factor apply_symbols for every unapplied K1 event
     cont = lg.table("symbol_continuity")
@@ -1014,7 +1036,7 @@ def _validate712(t, lock, fetch, ack, k1, rd, L, C, pit):
     def _why(x):
         if x["series"] in ("SM", "ST"):
             return "7-1.2 table covers SM/ST series (loader already applied them on request)"
-        if x["mapping_status"] == "isin_shared_in_cm_continuity_not_approved":
+        if x["mapping_status"] == "shared_isin_not_continuous":
             return "K1-2: symbol joined to the event by 6C-2 through a shared CM ISIN"
         return "UNEXPLAINED"
     new_ = new_.assign(change="added", explanation=[_why(x) for x in new_.to_dict("records")])
@@ -1089,6 +1111,24 @@ def _validate712(t, lock, fetch, ack, k1, rd, L, C, pit):
     t.add("V12-14 cm()/returns() runs record the OI-PL-007 warning and the K1 rule version", "v712", "OI-PL-007 and K1 in warnings; K1-2 in lineage",
           f"{sorted(w & {'OI-PL-007', 'K1'})}; {recd['q7_point_in_time_rules'].get('k1_rule_version')}",
           {"OI-PL-007", "K1"} <= w and recd["q7_point_in_time_rules"].get("k1_rule_version") == "K1-2", "loader.manifest; lineage.run_record", "HIGH")
+    # V12-15 K1-1 preserved and K1-1 vs K1-2 reconciled: K1-1 recomputed on the 7-1.2 inputs gives the 7-1.1 factor-event
+    # mappings exactly; every newly excluded return has a historically valid shared ISIN; nothing excluded only under K1-1
+    fa_, cand_ = lg.table("adjustment_factors"), lg.table("candidate_unrecorded_ca")
+    e1 = pit.return_exclusion_events(fa_, cand_, cont, rule="K1-1", isin_obs=lg.k1_isin_observations())
+    old_map = dict(zip(k711.event_id, k711.mapping_status))
+    diff1 = [x for x, m in zip(e1.event_id, e1.mapping_status) if x in old_map and old_map[x] != m]
+    miss1 = sorted(set(k711.event_id) - set(e1.event_id))
+    rec = rd("returns/k1_rule_reconciliation.csv")
+    new_ = rec[rec.change == "newly_excluded_under_K1-2"]
+    only1 = rec[rec.change == "excluded_only_under_K1-1"]
+    bad15 = new_[new_.mapping_status_k1_2 != "shared_isin_not_continuous"]
+    t.add("V12-15 K1-1 preserved; every return newly excluded by K1-2 has a historically valid shared ISIN", "v712",
+          "K1-1 = 7-1.1 mappings; 0 lost; newly excluded rows all shared_isin_not_continuous",
+          f"K1-1 events {len(e1)}, mapping differences vs 7-1.1 {len(diff1)}, missing {len(miss1)}; newly excluded {len(new_)} "
+          f"{new_.exclusion_id.tolist()[:5]}; excluded only under K1-1 {len(only1)}; invalid {len(bad15)}",
+          not diff1 and not miss1 and len(only1) == 0 and len(bad15) == 0 and len(new_) >= 1,
+          "returns/k1_rule_reconciliation.csv; research/7-1.1/returns/return_exclusions.csv", "CRITICAL")
+    res["k1_reconciliation"] = {"newly_excluded": new_.exclusion_id.tolist(), "k1_1_mapping_differences": len(diff1)}
     return res
 
 
@@ -1447,7 +1487,7 @@ def review72():
 
 EXPECTED_712_CHANGES = {
     "open_items/research_open_items.csv": "register 7-1.2: OI-PL-005 OPEN->RESOLVED, 5 new items, text/count updates, new owner_next_action column",
-    "returns/return_exclusions.csv": "K1-2: shared-ISIN symbols excluded; table now covers SM/ST series; mapping_status values extended",
+    "returns/return_exclusions.csv": "K1-2: historically valid shared-ISIN symbols excluded; table now covers SM/ST series; mapping_status values extended; mapping_evidence column added",
     "reports/build_report.json": "version, lock hash, rule K1-2 and new report sections (universe_evidence, factor_links_outside_continuity, lot_discrepancies)",
     "open_items/summary.json": "register 7-1.2 counts (72 items) and runner commit",
 }
@@ -1457,6 +1497,8 @@ NEW_712_FILES = {
     "fo_reference/lot_discrepancies.csv": "new: dated lot discrepancies (union of all archive runs) with cause class (lot values unchanged)",
     "corporate_actions/factor_links_outside_continuity.csv": "new: 6C-2 symbols scaled through a shared ISIN only",
     "validation/k1_table_7-1.1_vs_7-1.2.csv": "new: row-level K1 table difference",
+    "returns/k1_rule_reconciliation.csv": "new: K1-1 vs K1-2 on the same inputs; every newly excluded return",
+    "returns/k1_shared_isin_validity.csv": "new: identity evidence for every shared-ISIN symbol of a K1 factor event",
 }
 VERSION_FILES = ("manifests/", "validation/", "lineage/", "determinism/", "independent/")
 COMPARE_KEYS = {"returns/return_exclusions.csv": ["event_id", "series"], "open_items/research_open_items.csv": ["issue_id"],

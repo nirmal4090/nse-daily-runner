@@ -6,6 +6,12 @@ Fixture additions to the K1 fixture:
   GGG  applied factor 0.5 on 2005-01-07, apply_symbols GGG|HHH (HHH ISIN-shared, ambiguous) -- the OI-CA-014 pattern.
   SME1 candidate on series SM 2005-01-05 (OI-CA-009); SME1 also has an ST series with the same drop, not registered.
   AMB  ambiguous symbol listed in a factor row WITHOUT an ISIN (held NEW event): never excluded, never adjusted.
+K1-2 identity cases (7-1.2, Nirmal 2026-12-11), boundary-rejected events on 2005-01-07 whose event symbol has no CM rows:
+  FFF  CM ISIN = event ISIN INE00EEE0012 before and after the event          -> shared_isin_not_continuous (excluded)
+  KKK  CM ISIN INE00KKK0014, event ISIN INE00JJJ0018 (ambiguous link)        -> unverified: isin_differs_at_event
+  MMM  CM ISIN empty                                                          -> unverified: isin_missing_in_cm
+  QQQ  CM ISIN INE00PPP0010 before, INE00PPP0028 from the event (ISIN change) -> unverified: isin_differs_at_event
+  SSS  event ISIN 'INE0RRR' is not a 12-character ISIN                        -> unverified: event_isin_not_exact
 """
 import os, sys
 import numpy as np
@@ -32,14 +38,24 @@ def build(root):
     add += K._rows("HHH", "EQ", S[:6], [100, 101, 102, 103, 52, 53])        # ISIN-shared, trades across 2005-01-07
     add += K._rows("SME1", "SM", S, [60, 61, 30, 31, 32, 33, 34, 35])
     add += K._rows("SME1", "ST", S[1:4], [61, 30, 31])
+    for sym in ("KKK", "MMM", "QQQ", "SSS"):
+        add += K._rows(sym, "EQ", S, [40, 41, 42, 43, 32, 33, 34, 35])
     cm = pd.concat([cm, pd.DataFrame(add)], ignore_index=True)
+    cm.loc[cm.symbol == "FFF", "isin"] = "INE00EEE0012"
+    cm.loc[cm.symbol == "KKK", "isin"] = "INE00KKK0014"
+    cm.loc[cm.symbol == "QQQ", "isin"] = np.where(cm[cm.symbol == "QQQ"].date < "2005-01-07", "INE00PPP0010", "INE00PPP0028")
+    cm.loc[cm.symbol == "SSS", "isin"] = "INE0RRR"
     cm.to_parquet(f"{root}/cm_unified/cm_2005.parquet", index=False)
     fac = pd.read_csv(f"{root}/{C.REFERENCE_FILES['adjustment_factors']}", dtype=str, keep_default_na=False)
     fac["isin"] = ""
     fac["factor"] = np.where(fac.applied == "True", "1.0", "")      # K1 fixture's applied BBB row has no factor: keep it neutral
     extra = pd.DataFrame([
         {"symbol": "EEE", "ex_date": "2005-01-07", "ex_session": "2005-01-07", "apply_symbols": "EEE|FFF", "nse_subject": "Bonus 1:4",
-         "status": "not_applied:boundary_inconsistent", "applied": "False", "isin": "INE0EEE", "factor": "0.8"},
+         "status": "not_applied:boundary_inconsistent", "applied": "False", "isin": "INE00EEE0012", "factor": "0.8"},
+        *[{"symbol": ev, "ex_date": "2005-01-07", "ex_session": "2005-01-07", "apply_symbols": f"{ev}|{ex}", "nse_subject": "Bonus 1:4",
+           "status": "not_applied:boundary_inconsistent", "applied": "False", "isin": isin, "factor": "0.8"}
+          for ev, ex, isin in (("JJJ", "KKK", "INE00JJJ0018"), ("LLL", "MMM", "INE00LLL0013"), ("PPP", "QQQ", "INE00PPP0010"),
+                               ("RRR", "SSS", "INE0RRR"))],
         {"symbol": "GGG", "ex_date": "2005-01-07", "ex_session": "2005-01-07", "apply_symbols": "GGG|HHH", "nse_subject": "Bonus 1:1",
          "status": "applied:boundary_consistent", "applied": "True", "isin": "INE0GGG", "factor": "0.5"},
     ])
@@ -66,7 +82,8 @@ def build(root):
     cont = pd.read_csv(f"{root}/{C.REFERENCE_FILES['symbol_continuity']}", dtype=str, keep_default_na=False)
     cont = pd.concat([cont, pd.DataFrame([
         {"old_symbol": "FFF", "new_symbol": "EEE", "effective_date": "2005-01-12", "status": "ambiguous:isin_agrees_timing_differs"},
-        {"old_symbol": "HHH", "new_symbol": "GGG", "effective_date": "2005-01-07", "status": "ambiguous:isin_only_no_nse_record"}])])
+        {"old_symbol": "HHH", "new_symbol": "GGG", "effective_date": "2005-01-07", "status": "ambiguous:isin_only_no_nse_record"},
+        {"old_symbol": "KKK", "new_symbol": "JJJ", "effective_date": "2005-01-12", "status": "ambiguous:timing_inconsistent"}])])
     cont.to_csv(f"{root}/{C.REFERENCE_FILES['symbol_continuity']}", index=False)
     files = dict(lock["files"])
     for ds in ("cm", "cm_adjusted"):
@@ -104,7 +121,9 @@ def test_isin_shared_symbol_return_excluded_but_histories_not_joined(ld):
     f = _row(r, "FFF", "EQ", "2005-01-07")                                  # (01-06, 01-07] contains the EEE event
     assert f.return_status == "excluded:OI-CA-003"
     ev = ld.return_exclusion_events()
-    assert ev[ev.symbol == "FFF"].mapping_status.tolist() == ["isin_shared_in_cm_continuity_not_approved"]
+    assert ev[ev.symbol == "FFF"].mapping_status.tolist() == ["shared_isin_not_continuous"]
+    assert "INE00EEE0012" in ev[ev.symbol == "FFF"].mapping_evidence.iloc[0]
+    assert "linked" not in ev[ev.symbol == "FFF"].mapping_status.iloc[0]
     assert set(r.symbol) >= {"FFF"} and "EEE" not in set(r.symbol)        # no join: EEE gets no FFF history
     px = ld.cm("2005-01-03", "2005-01-12")
     assert (px[px.symbol == "FFF"].adjustment_factor == 1.0).all()           # the rejected factor is never applied
@@ -121,10 +140,11 @@ def test_approved_link_still_excluded(ld):
 def test_unapproved_factor_links_listed_and_warned(ld):
     links = ld.unapproved_factor_links()
     got = set(zip(links.event_symbol, links.extra_symbol, links.applied))
-    assert got == {("EEE", "FFF", "False"), ("GGG", "HHH", "True"), ("NEW", "AMB", "False")}
+    assert got == {("EEE", "FFF", "False"), ("GGG", "HHH", "True"), ("NEW", "AMB", "False"), ("JJJ", "KKK", "False"),
+                   ("LLL", "MMM", "False"), ("PPP", "QQQ", "False"), ("RRR", "SSS", "False")}
     ld.cm("2005-01-03", "2005-01-12")
     w = [x for x in ld.manifest()["warnings"] if x["issue_id"] == "OI-CA-014"]
-    assert w and set(w[0]["symbols"]) == {"AMB", "FFF", "HHH"}
+    assert w and set(w[0]["symbols"]) == {"AMB", "FFF", "HHH", "KKK", "MMM", "QQQ", "SSS"}
 
 
 def test_existing_applied_factor_unchanged_and_raw_prices_unchanged(ld):
@@ -146,14 +166,73 @@ def test_k1_symbols_equal_factor_apply_symbols_for_unapplied_events(ld):
         want = set(r["apply_symbols"].split("|")) | {r["symbol"]}
         got = set(ev[(ev.event_symbol == r["symbol"]) & (ev.event_date == (r["ex_session"] or r["ex_date"]))].symbol)
         assert got == want
-        applied_to = set(ev[(ev.event_symbol == r["symbol"]) & (ev.mapping_status != "mapping_unestablished")].symbol)
-        isin = str(r.get("isin") or "")
-        assert applied_to == (want if isin else {s for s in want if s == r["symbol"] or pit.linked_root(ld.table("symbol_continuity"))(s) == pit.linked_root(ld.table("symbol_continuity"))(r["symbol"])})
+        applied_to = set(ev[(ev.event_symbol == r["symbol"]) & ev.mapping_status.isin(pit.APPLYING_MAPPINGS)].symbol)
+        root = pit.linked_root(ld.table("symbol_continuity"))
+        base = {s for s in want if s == r["symbol"] or root(s) == root(r["symbol"])}
+        assert applied_to == base | ({"FFF"} if r["symbol"] == "EEE" else set())   # only the historically valid shared ISIN
 
 
 def test_k1_rule_version_and_text():
-    assert pit.K1_RULE_VERSION == "K1-2"
-    assert "shared CM ISIN" in pit.K1_RULE and "histories are never joined" in pit.K1_RULE
+    assert pit.K1_RULE_VERSION == "K1-2" and pit.K1_RULES == ("K1-1", "K1-2")
+    assert "shared CM ISIN" in pit.K1_RULE and "historically valid" in pit.K1_RULE and "histories are never joined" in pit.K1_RULE
+
+
+# ---------------------------------------------------------------- K1-2 identity cases (exact / different / missing / changed ISIN)
+def _status(ld, sym):
+    ev = ld.return_exclusion_events()
+    return ev[ev.symbol == sym].mapping_status.tolist()
+
+
+@pytest.mark.parametrize("sym,reason", [("KKK", "isin_differs_at_event"), ("MMM", "isin_missing_in_cm"),
+                                        ("QQQ", "isin_differs_at_event"), ("SSS", "event_isin_not_exact")])
+def test_k12_unverified_shared_isin_not_propagated_and_warned(ld, sym, reason):
+    assert _status(ld, sym) == [f"shared_isin_unverified:{reason}"]
+    r = ld.returns("2005-01-03", "2005-01-12")
+    assert _row(r, sym, "EQ", "2005-01-07").return_status == "ok"            # exclusion not propagated
+    w = [x for x in ld.manifest()["warnings"] if x["issue_id"] == "OI-CA-003" and sym in x["message"]]
+    assert w and "not historically verified" in w[0]["message"]
+
+
+def test_k12_historical_isin_change_evidence_names_both_isins(ld):
+    ev = ld.return_exclusion_events()
+    e = ev[ev.symbol == "QQQ"].mapping_evidence.iloc[0]
+    assert "INE00PPP0010" in e and "INE00PPP0028" in e
+
+
+def test_k12_ambiguous_link_with_different_isin_never_joined(ld):
+    r = ld.returns("2005-01-03", "2005-01-12")
+    assert "JJJ" not in set(r.symbol)                                        # KKK history is not given to JJJ
+    px = ld.cm("2005-01-03", "2005-01-12")
+    assert (px[px.symbol == "KKK"].adjustment_factor == 1.0).all()
+
+
+def test_k12_multi_session_return(ld):
+    r = ld.returns("2005-01-03", "2005-01-12")
+    v, why = ld.multi_session_return(r, "FFF", "EQ", "2005-01-04", "2005-01-10")
+    assert v is None and "OI-CA-003" in str(why)                             # inherits the K1-2 exclusion
+    v2, _ = ld.multi_session_return(r, "KKK", "EQ", "2005-01-04", "2005-01-10")
+    assert v2 is not None                                                     # unverified: not excluded
+
+
+def test_k11_preserved_and_reconciliation(ld):
+    fa, cand, cont = ld.table("adjustment_factors"), ld.table("candidate_unrecorded_ca"), ld.table("symbol_continuity")
+    obs = ld.k1_isin_observations()
+    e1 = pit.return_exclusion_events(fa, cand, cont, rule="K1-1", isin_obs=obs)
+    e2 = pit.return_exclusion_events(fa, cand, cont, rule="K1-2", isin_obs=obs)
+    assert set(e1.event_id) == set(e2.event_id)                               # same events and symbols
+    a1 = set(e1[e1.mapping_status.isin(pit.APPLYING_MAPPINGS)].event_id)
+    a2 = set(e2[e2.mapping_status.isin(pit.APPLYING_MAPPINGS)].event_id)
+    assert a1 <= a2 and {x.split(":")[4] for x in a2 - a1} == {"FFF"}       # K1-2 adds only the verified shared ISIN
+    assert e1[e1.symbol == "FFF"].mapping_status.tolist() == ["mapping_unestablished"]
+    assert (e1.exclusion_rule_version == "K1-1").all() and (e2.exclusion_rule_version == "K1-2").all()
+    with pytest.raises(ValueError):
+        pit.return_exclusion_events(fa, cand, cont, rule="K1-0")
+
+
+def test_no_user_option_selects_the_rule():
+    import inspect
+    assert list(inspect.signature(L.ResearchLoader.return_exclusion_events).parameters) == ["self"]
+    assert "rule" not in inspect.signature(L.ResearchLoader.returns).parameters
 
 
 # ---------------------------------------------------------------- P4: SME series
