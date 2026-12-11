@@ -1180,7 +1180,7 @@ def review72():
     sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "tools"))
     import review72 as RV
     from research import config as C, pit
-    parts = (os.environ.get("REVIEW_PARTS") or "gatech,sme,lots,pit").split(",")
+    parts = (sys.argv[2] if len(sys.argv) > 2 else "gatech,sme,lots,pit").split(",")
     lock = load_lock("7-1.1")
     fetch = _fetcher(lock["hf_revision"])
     fetch_out = lambda rel: retry(hf_hub_download, hf_sync.repo_id(), f"research/7-1.1/{rel}", repo_type="dataset", token=hf_sync.api.token, cache_dir="/tmp/r7o")

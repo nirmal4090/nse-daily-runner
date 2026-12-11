@@ -52,7 +52,7 @@ def gatech(ld, fetch, years, out, pit):
     ca_p = fetch(CA_ALL)
     ca = rcsv(ca_p)
     ca["nse_row"] = range(2, len(ca) + 2)
-    ca_rows = ca[ca.symbol.isin(syms) | ca.get("isin", pd.Series("", index=ca.index)).isin(set(rows_af.isin))]
+    ca_rows = ca[ca.symbol.isin(syms) | ca.get("isin", pd.Series("", index=ca.index)).isin(set(rows_af["isin"]))]
     ca_rows.to_csv(f"{out}/gatech_nse_ca_records.csv", index=False)
     sc_rows = sc[sc.old_symbol.isin(syms) | sc.new_symbol.isin(syms)]
     sc_rows.to_csv(f"{out}/gatech_continuity_rows.csv", index=False)
