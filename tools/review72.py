@@ -314,3 +314,61 @@ def pit_gaps(ld, fetch_out, out):
             probes[name] = {"url": url, "status": f"unavailable: {type(e).__name__}: {str(e)[:80]}"}
     res["nse_probes"] = probes
     return res
+
+
+def _nse_date(x):
+    for f in ("%d-%b-%y", "%d-%b-%Y", "%d-%m-%Y"):
+        try:
+            return pd.to_datetime(str(x).strip(), format=f).strftime("%Y-%m-%d")
+        except Exception:
+            pass
+    return None
+
+
+def pit_more(ld, fetch_out, out, review_get, special_days):
+    """Universe gaps, second pass: what the NSE lists fetched in the first pass can and cannot classify."""
+    nd = pd.read_parquet(fetch_out("universe/cm_universe_nontraded_days.parquet"))
+    unk = nd[nd.status == "absent_unknown_reason"][["date", "symbol", "series"]].astype(str)
+    sp = pd.read_csv(fetch_out("universe/cm_universe_spells.csv"), dtype=str, keep_default_na=False)
+    res = {"absent_unknown_reason": len(unk)}
+    sus = rcsv(review_get("nse_suspended.csv"))
+    sus.columns = [c.strip() for c in sus.columns]
+    sus["d"] = sus["Date of Suspension"].map(_nse_date)
+    sd = dict(zip(sus.Symbol.str.strip(), sus.d))
+    m = unk[unk.symbol.isin(sd)]
+    after = m[[d >= sd[s] for d, s in zip(m.date, m.symbol)]] if len(m) else m
+    after.to_csv(f"{out}/absent_unknown_on_or_after_nse_suspension_date.csv", index=False)
+    res["suspension_list"] = {"rows": len(sus), "dates_parsed": int(sus.d.notna().sum()), "date_range": [sus.d.min(), sus.d.max()],
+                              "symbols_in_cm_spells": int(sus.Symbol.str.strip().isin(set(sp.symbol)).sum()),
+                              "unknown_rows_for_listed_symbols": len(m), "unknown_rows_on_or_after_suspension_date": len(after),
+                              "spells_ending_within_5_days_after_suspension": int(sum(1 for r in sp.to_dict("records") if r["symbol"] in sd and sd[r["symbol"]]
+                                                                                     and r["last_observed"] <= sd[r["symbol"]] and
+                                                                                     (pd.Timestamp(sd[r["symbol"]]) - pd.Timestamp(r["last_observed"])).days <= 5))}
+    eq = rcsv(review_get("nse_equity_l.csv"))
+    eq.columns = [c.strip() for c in eq.columns]
+    eq["ld"] = eq["DATE OF LISTING"].map(_nse_date)
+    first = sp.groupby("symbol").first_observed.min()
+    j = eq[eq.SYMBOL.isin(first.index)].copy()
+    j["first_obs"] = j.SYMBOL.map(first)
+    j["days"] = [(pd.Timestamp(a) - pd.Timestamp(b)).days if a and b else None for a, b in zip(j.first_obs, j.ld)]
+    j[["SYMBOL", "SERIES", "ld", "first_obs", "days"]].to_csv(f"{out}/listing_date_vs_first_observation.csv", index=False)
+    res["equity_l"] = {"rows": len(eq), "in_cm": len(j), "listing_on_or_after_2000_01_03": int((j.ld >= "2000-01-03").sum()),
+                       "first_obs_equals_listing": int((j.first_obs == j.ld).sum()),
+                       "first_obs_within_5_days_after_listing": int(((j.days >= 0) & (j.days <= 5)).sum()),
+                       "first_obs_more_than_5_days_after_listing_post2000": int(((j.days > 5) & (j.ld >= "2000-01-03")).sum()),
+                       "first_obs_before_listing": int((j.days < 0).sum())}
+    dl = rcsv(review_get("nse_delisted.csv"))
+    dl.columns = [c.strip() for c in dl.columns]
+    dl["d"] = dl["Delisted Date"].map(_nse_date)
+    last = sp.groupby("symbol").last_observed.max()
+    k = dl[dl.Symbol.str.strip().isin(last.index)].copy()
+    k["last_obs"] = k.Symbol.str.strip().map(last)
+    k["days"] = [(pd.Timestamp(b) - pd.Timestamp(a)).days if a and b else None for a, b in zip(k.last_obs, k.d)]
+    res["delisted"] = {"rows": len(dl), "in_cm": len(k), "last_obs_before_delisting": int((k.days >= 0).sum()),
+                       "last_obs_within_30_days_before": int(((k.days >= 0) & (k.days <= 30)).sum()),
+                       "last_obs_after_delisting": int((k.days < 0).sum()), "median_gap_days": float(k.days.median()) if len(k) else None}
+    sp_days = set(special_days)
+    on_sp = unk[unk.date.isin(sp_days)]
+    res["on_weekend_special_sessions"] = {"special_days_list": len(sp_days), "unknown_rows": len(on_sp),
+                                          "note": "special_sessions.txt comes from the data audit, not from an NSE notice"}
+    return res
