@@ -1171,5 +1171,44 @@ def verify_manifest():
                       "exclusion_manifest_sha_ok": exm_ok, "schema_missing": meta["schema_check"]["missing_or_empty"]}))
 
 
+REVIEW_DIR = "repair/phase7_1_2_review"
+
+
+def review72():
+    """Phase 7-1.2 review evidence. Reads the 7-1.1 lock and outputs; writes only under repair/phase7_1_2_review/."""
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "tools"))
+    import review72 as RV
+    from research import config as C, pit
+    parts = (os.environ.get("REVIEW_PARTS") or "gatech,sme,lots,pit").split(",")
+    lock = load_lock("7-1.1")
+    fetch = _fetcher(lock["hf_revision"])
+    fetch_out = lambda rel: retry(hf_hub_download, hf_sync.repo_id(), f"research/7-1.1/{rel}", repo_type="dataset", token=hf_sync.api.token, cache_dir="/tmp/r7o")
+    out = "rv"
+    os.makedirs(out, exist_ok=True)
+    ld = _loader(lock)
+    res = {"lock_sha256": lock["lock_sha256"], "hf_revision": lock["hf_revision"], "runner_commit": os.environ.get("GITHUB_SHA", "")}
+    years = C.DATASETS["cm"]["years"]
+    import traceback
+    jobs = {"gatech": lambda: RV.gatech(ld, fetch, years, out, pit), "sme": lambda: RV.sme(ld, out, fetch_out("returns/return_exclusions.csv")),
+            "lots": lambda: RV.lots(fetch_out, out, ld), "pit": lambda: RV.pit_gaps(ld, fetch_out, out)}
+    for p_ in parts:
+        try:
+            res[p_] = jobs[p_]()
+        except Exception as e:
+            res[p_] = {"error": f"{type(e).__name__}", "traceback": traceback.format_exc()[-3000:]}
+            print(json.dumps({"part": p_, "error": type(e).__name__}))
+            print(traceback.format_exc()[-1500:], file=sys.stderr)
+    json.dump(res, open(f"{out}/review_summary_{'_'.join(parts)}.json", "w"), indent=1, default=str)
+    files = [os.path.join(out, f) for f in sorted(os.listdir(out))]
+    retry(hf_sync.api.create_commit, hf_sync.repo_id(), repo_type="dataset", commit_message=f"phase 7-1.2 review evidence: {','.join(parts)}",
+          operations=[CommitOperationAdd(path_in_repo=f"{REVIEW_DIR}/{os.path.basename(f)}", path_or_fileobj=f) for f in files])
+    cnt = {}
+    for k, v in res.items():
+        if isinstance(v, dict):
+            cnt[k] = {a: b for a, b in v.items() if isinstance(b, (int, float, bool)) and not isinstance(b, str)}
+    print(json.dumps(cnt, default=str)[:3000])
+
+
 if __name__ == "__main__":
-    {"open_items": open_items, "pin": pin, "pin_derived": pin_derived, "build": build, "validate7": validate7, "manifest7": manifest7, "determinism7": determinism7, "indep7": indep7, "lotstats": lotstats, "verify_manifest": verify_manifest}[sys.argv[1]]()
+    {"open_items": open_items, "pin": pin, "pin_derived": pin_derived, "build": build, "validate7": validate7, "manifest7": manifest7, "determinism7": determinism7, "indep7": indep7, "lotstats": lotstats, "verify_manifest": verify_manifest, "review72": review72}[sys.argv[1]]()
