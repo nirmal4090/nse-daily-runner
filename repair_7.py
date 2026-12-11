@@ -1414,6 +1414,7 @@ def review72():
     import traceback
     jobs = {"gatech": lambda: RV.gatech(ld, fetch, years, out, pit), "sme": lambda: RV.sme(ld, out, fetch_out("returns/return_exclusions.csv")),
             "lots": lambda: RV.lots(fetch_out, out, ld), "pit": lambda: RV.pit_gaps(ld, fetch_out, out),
+            "lotsu": lambda: RV.lots_union(lambda v, rel: retry(hf_hub_download, hf_sync.repo_id(), f"research/{v}/{rel}", repo_type="dataset", token=hf_sync.api.token, cache_dir="/tmp/r7u"), out),
             "pit2": lambda: RV.pit_more(ld, fetch_out, out,
                                         lambda f: retry(hf_hub_download, hf_sync.repo_id(), f"{REVIEW_DIR}/{f}", repo_type="dataset", token=hf_sync.api.token, cache_dir="/tmp/r7r"),
                                         [l.strip() for l in open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "special_sessions.txt")) if l.strip() and not l.startswith("#")])}
