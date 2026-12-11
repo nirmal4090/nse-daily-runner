@@ -25,7 +25,7 @@ if task == "pin":
 spec = importlib.util.spec_from_file_location("repair_7_old", os.path.join(wt, "repair_7.py"))
 m = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(m)
-if task == "open_items":
+if task == "open_items" and os.environ.get("DRYRUN_SELF") != "1":   # 7-1.2 open_items pins its own evidence revision
     _orig = m.hf_hub_download
 
     def _at_rev(*a, **k):
