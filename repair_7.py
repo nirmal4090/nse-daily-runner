@@ -1260,7 +1260,7 @@ def manifest7():
 
 # ---------------------------------------------------------------------------------------------------------------- 7-1.1 Task 2
 # build_report.json records no commit: the GitHub run whose outputs were published ran at these commits
-BUILD_COMMIT = {"research/7-1.1": "7c1fdf5", "research/7-1.2": "ba4f1ad"}   # 7-1.2: run 48685987760
+BUILD_COMMIT = {"research/7-1.1": "7c1fdf5", "research/7-1.2": "96b2543"}   # 7-1.2: run 48708705546
 
 
 SELF_NOT_BUILD = ("manifests/build_manifest", "validation/old_vs_new", "determinism/", "independent/")
