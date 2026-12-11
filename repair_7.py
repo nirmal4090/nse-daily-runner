@@ -1155,5 +1155,21 @@ def lotstats():
                       "not_comparable_lot_differs_probe": int(ncd.snapshot.str.startswith("repair/").sum())}))
 
 
+def verify_manifest():
+    """Counts only: every row of the published 7-1.1 build manifest against the sha256 of the file as published now."""
+    api, rid = hf_sync.api, hf_sync.repo_id()
+    head = api.dataset_info(rid).sha
+    get = lambda p_: retry(hf_hub_download, rid, p_, repo_type="dataset", token=api.token, revision=head, cache_dir="/tmp/r7v")
+    bm = pd.read_csv(get(f"{HFOUT}/manifests/build_manifest.csv"), dtype=str, keep_default_na=False)
+    meta = json.load(open(get(f"{HFOUT}/manifests/build_manifest.json")))
+    bad = [r["path"] for r in bm.to_dict("records") if sha(get(r["path"])) != r["sha256"]]
+    listed = set(bm.path)
+    tree = {f.path for f in api.list_repo_tree(rid, HFOUT, repo_type="dataset", recursive=True, revision=head) if getattr(f, "size", None) is not None}
+    exm_ok = sha(get(f"{HFOUT}/manifests/exclusion_manifest.csv")) == meta["exclusion_manifest_sha256"]
+    print(json.dumps({"rows": len(bm), "hash_mismatch": len(bad), "mismatch_names": [b.split("/")[-1] for b in bad],
+                      "files_not_listed": sorted(p.split(f"{HFOUT}/")[1] for p in tree - listed),
+                      "exclusion_manifest_sha_ok": exm_ok, "schema_missing": meta["schema_check"]["missing_or_empty"]}))
+
+
 if __name__ == "__main__":
-    {"open_items": open_items, "pin": pin, "pin_derived": pin_derived, "build": build, "validate7": validate7, "manifest7": manifest7, "determinism7": determinism7, "indep7": indep7, "lotstats": lotstats}[sys.argv[1]]()
+    {"open_items": open_items, "pin": pin, "pin_derived": pin_derived, "build": build, "validate7": validate7, "manifest7": manifest7, "determinism7": determinism7, "indep7": indep7, "lotstats": lotstats, "verify_manifest": verify_manifest}[sys.argv[1]]()
