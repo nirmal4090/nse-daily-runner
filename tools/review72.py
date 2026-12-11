@@ -377,7 +377,7 @@ def pit_more(ld, fetch_out, out, review_get, special_days):
 def lots_union(fetch_at, commits, out):
     """7-1.2: Wayback captures fetched differ between runs (rate limits, and Wayback redirects a requested timestamp to the
     nearest capture it holds). Freeze the union of every independent lot run (7-1.1 and each 7-1.2 indep7 commit) as one locked
-    input, so every dated discrepancy any run found is registered. Rows are deduplicated on (snapshot, symbol, month), preferring
+    input, so every dated discrepancy any run found is registered. Rows are deduplicated on (snapshot, symbol, month, table lot), preferring
     runs that recorded the capture actually served; a conflicting duplicate is counted, never resolved silently."""
     import hashlib
     parts, sparts, src = [], [], {}
@@ -394,7 +394,7 @@ def lots_union(fetch_at, commits, out):
         parts.append(c)
         sparts.append(sn)
     c = pd.concat(parts, ignore_index=True)
-    k = ["snapshot", "symbol", "month"]
+    k = ["snapshot", "symbol", "month", "table_lot"]   # weekly contracts can carry several table lots for one NSE month
     cols = [x for x in c.columns if x != "from_run"]
     conflict = c.drop_duplicates(cols).duplicated(k, keep=False)
     runs = c.groupby(k).from_run.agg(lambda x: "|".join(sorted(set(x)))).rename("found_in_runs")
