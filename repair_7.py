@@ -1031,15 +1031,15 @@ def _validate712(t, lock, fetch, ack, k1, rd, L, C, pit):
     # V12-07 SME: every SM/ST candidate applies only on its series; EQ/BE/BZ requests unaffected
     sme = k1s[k1s.series.isin(["SM", "ST"]) & (k1s.applies == "True")]
     bad7 = []
-    for e_ in sme.drop_duplicates("exclusion_id").head(40).to_dict("records"):
+    for e_ in sme.drop_duplicates("exclusion_id").to_dict("records"):   # every SM/ST exclusion (no sample cap)
         l7 = L.ResearchLoader(lock, fetch, overrides=ack, run_id="validate7-V12-07")
         a_ = l7.returns(e_["previous_observation_date"], e_["return_end_date"], series=[e_["series"]], symbols=[e_["symbol"]])
         b_ = l7.returns(e_["previous_observation_date"], e_["return_end_date"], symbols=[e_["symbol"]])
         hit = a_[(a_.date == e_["return_end_date"]) & a_.return_exclusions.str.contains(e_["issue_id"])]
         if len(hit) != 1 or (b_.return_exclusions != "").any():
             bad7.append(e_["exclusion_id"])
-    t.add("V12-07 SME (SM/ST) exclusions applied when requested, never to EQ/BE/BZ", "v712", "0 problems",
-          f"{len(sme)} SM/ST exclusions; checked {min(len(sme), 40)}; problems {len(bad7)} {bad7[:3]}", len(sme) > 0 and not bad7,
+    t.add("V12-07 SME (SM/ST) exclusions applied when requested, never to EQ/BE/BZ", "v712", "every SM/ST exclusion checked; 0 problems",
+          f"{len(sme)} SM/ST exclusions; checked {len(sme)}; problems {len(bad7)} {bad7[:3]}", len(sme) > 0 and not bad7,
           "returns/return_exclusions.csv SM/ST rows vs loader.returns", "HIGH")
     # V12-08 factor links outside continuity: listed, factors unchanged
     ufl = rd("corporate_actions/factor_links_outside_continuity.csv")
