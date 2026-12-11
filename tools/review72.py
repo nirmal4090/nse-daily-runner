@@ -372,3 +372,34 @@ def pit_more(ld, fetch_out, out, review_get, special_days):
     res["on_weekend_special_sessions"] = {"special_days_list": len(sp_days), "unknown_rows": len(on_sp),
                                           "note": "special_sessions.txt comes from the data audit, not from an NSE notice"}
     return res
+
+
+def lots_union(fetch_ver, out):
+    """7-1.2: Wayback captures fetched differ between runs (rate limits). Freeze the union of the 7-1.1 and 7-1.2 independent
+    lot comparisons as one locked input, so every dated discrepancy found by either run is registered. Comparison rows are
+    deduplicated on (snapshot, symbol, month); a conflicting duplicate is reported, never resolved silently."""
+    import hashlib
+    parts, sparts, src = [], [], {}
+    for v in ("7-1.1", "7-1.2"):
+        pc, ps = fetch_ver(v, "independent/lot_size_vs_nse_files.csv"), fetch_ver(v, "independent/lot_size_snapshots.csv")
+        src[v] = {"comparisons_sha256": hashlib.sha256(open(pc, "rb").read()).hexdigest(),
+                  "snapshots_sha256": hashlib.sha256(open(ps, "rb").read()).hexdigest()}
+        c = pd.read_csv(pc, dtype=str, keep_default_na=False).assign(from_run=v)
+        sn = pd.read_csv(ps, dtype=str, keep_default_na=False).assign(from_run=v)
+        src[v].update(rows=len(c), discrepancies=int((c.result == "discrepancy").sum()), snapshots=int(sn.source.nunique()))
+        parts.append(c)
+        sparts.append(sn)
+    c = pd.concat(parts, ignore_index=True)
+    k = ["snapshot", "symbol", "month"]
+    cols = [x for x in c.columns if x != "from_run"]
+    conflict = c.drop_duplicates(cols).duplicated(k, keep=False)
+    runs = c.groupby(k).from_run.agg(lambda x: "|".join(sorted(set(x)))).rename("found_in_runs")
+    u = c.drop_duplicates(k).drop(columns="from_run").merge(runs.reset_index(), on=k)
+    sn = pd.concat(sparts, ignore_index=True)
+    su = sn.drop_duplicates("source").drop(columns="from_run")
+    u.to_csv(f"{out}/lot_size_vs_nse_files_union.csv", index=False, lineterminator="\n")
+    su.to_csv(f"{out}/lot_size_snapshots_union.csv", index=False, lineterminator="\n")
+    d = u[u.result == "discrepancy"]
+    return {"sources": src, "union_rows": len(u), "union_discrepancies": len(d), "conflicting_duplicates": int(conflict.sum()),
+            "discrepancies_by_runs": d.found_in_runs.value_counts().to_dict(), "union_snapshots": int(su.source.nunique()),
+            "discrepancy_contracts": int(d[["symbol", "month"]].drop_duplicates().shape[0]), "discrepancy_symbols": int(d.symbol.nunique())}
