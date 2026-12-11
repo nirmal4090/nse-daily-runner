@@ -1396,6 +1396,14 @@ def verify_manifest():
 REVIEW_DIR = "repair/phase7_1_2_review"
 
 
+def _indep_runs():
+    """Every independent-validation commit for 7-1.2 (newest first) plus the published 7-1.1 run, as (label, version, revision)."""
+    api, rid = hf_sync.api, hf_sync.repo_id()
+    cs = [c for c in api.list_repo_commits(rid, repo_type="dataset") if (c.title or "").startswith("phase 7 (7-1.2): independent validation")]
+    runs = [(f"7-1.2_run{len(cs) - i}_{c.commit_id[:8]}", "7-1.2", c.commit_id) for i, c in enumerate(cs)]
+    return runs + [("7-1.1", "7-1.1", api.dataset_info(rid).sha)]
+
+
 def review72():
     """Phase 7-1.2 review evidence. Reads the 7-1.1 lock and outputs; writes only under repair/phase7_1_2_review/."""
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -1414,7 +1422,8 @@ def review72():
     import traceback
     jobs = {"gatech": lambda: RV.gatech(ld, fetch, years, out, pit), "sme": lambda: RV.sme(ld, out, fetch_out("returns/return_exclusions.csv")),
             "lots": lambda: RV.lots(fetch_out, out, ld), "pit": lambda: RV.pit_gaps(ld, fetch_out, out),
-            "lotsu": lambda: RV.lots_union(lambda v, rel: retry(hf_hub_download, hf_sync.repo_id(), f"research/{v}/{rel}", repo_type="dataset", token=hf_sync.api.token, cache_dir="/tmp/r7u"), out),
+            "lotsu": lambda: RV.lots_union(lambda path, rev: retry(hf_hub_download, hf_sync.repo_id(), path, repo_type="dataset", token=hf_sync.api.token, cache_dir="/tmp/r7u", revision=rev),
+                                           _indep_runs(), out),
             "pit2": lambda: RV.pit_more(ld, fetch_out, out,
                                         lambda f: retry(hf_hub_download, hf_sync.repo_id(), f"{REVIEW_DIR}/{f}", repo_type="dataset", token=hf_sync.api.token, cache_dir="/tmp/r7r"),
                                         [l.strip() for l in open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "special_sessions.txt")) if l.strip() and not l.startswith("#")])}

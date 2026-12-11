@@ -374,19 +374,23 @@ def pit_more(ld, fetch_out, out, review_get, special_days):
     return res
 
 
-def lots_union(fetch_ver, out):
-    """7-1.2: Wayback captures fetched differ between runs (rate limits). Freeze the union of the 7-1.1 and 7-1.2 independent
-    lot comparisons as one locked input, so every dated discrepancy found by either run is registered. Comparison rows are
-    deduplicated on (snapshot, symbol, month); a conflicting duplicate is reported, never resolved silently."""
+def lots_union(fetch_at, commits, out):
+    """7-1.2: Wayback captures fetched differ between runs (rate limits, and Wayback redirects a requested timestamp to the
+    nearest capture it holds). Freeze the union of every independent lot run (7-1.1 and each 7-1.2 indep7 commit) as one locked
+    input, so every dated discrepancy any run found is registered. Rows are deduplicated on (snapshot, symbol, month), preferring
+    runs that recorded the capture actually served; a conflicting duplicate is counted, never resolved silently."""
     import hashlib
     parts, sparts, src = [], [], {}
-    for v in ("7-1.2", "7-1.1"):   # 7-1.2 first: its rows carry the capture Wayback actually served, so they win duplicates
-        pc, ps = fetch_ver(v, "independent/lot_size_vs_nse_files.csv"), fetch_ver(v, "independent/lot_size_snapshots.csv")
-        src[v] = {"comparisons_sha256": hashlib.sha256(open(pc, "rb").read()).hexdigest(),
-                  "snapshots_sha256": hashlib.sha256(open(ps, "rb").read()).hexdigest()}
-        c = pd.read_csv(pc, dtype=str, keep_default_na=False).assign(from_run=v)
-        sn = pd.read_csv(ps, dtype=str, keep_default_na=False).assign(from_run=v)
-        src[v].update(rows=len(c), discrepancies=int((c.result == "discrepancy").sum()), snapshots=int(sn.source.nunique()))
+    for label, path_ver, rev in commits:   # ordered: verified runs first
+        pc = fetch_at(f"research/{path_ver}/independent/lot_size_vs_nse_files.csv", rev)
+        ps = fetch_at(f"research/{path_ver}/independent/lot_size_snapshots.csv", rev)
+        c = pd.read_csv(pc, dtype=str, keep_default_na=False).assign(from_run=label)
+        sn = pd.read_csv(ps, dtype=str, keep_default_na=False).assign(from_run=label)
+        ver = "served_timestamp" in sn.columns
+        src[label] = {"revision": rev, "comparisons_sha256": hashlib.sha256(open(pc, "rb").read()).hexdigest(),
+                      "snapshots_sha256": hashlib.sha256(open(ps, "rb").read()).hexdigest(), "served_capture_recorded": ver,
+                      "rows": len(c), "discrepancies": int((c.result == "discrepancy").sum()), "snapshots": int(sn.source.nunique())}
+        sn["_verified"] = ver & (sn.get("served_timestamp", pd.Series("", index=sn.index)).fillna("") != "") | (sn.kind == "nse_probe")
         parts.append(c)
         sparts.append(sn)
     c = pd.concat(parts, ignore_index=True)
@@ -397,10 +401,8 @@ def lots_union(fetch_ver, out):
     u = c.drop_duplicates(k).merge(runs.reset_index(), on=k)
     sn = pd.concat(sparts, ignore_index=True)
     su = sn.drop_duplicates("source")
-    verified = set(su[(su.from_run == "7-1.2") & (su.get("served_timestamp", pd.Series("", index=su.index)).fillna("") != "")].source)
-    verified |= set(su[su.kind == "nse_probe"].source)
-    u["capture_date_verified"] = u.snapshot.isin(verified)
-    u, su = u.drop(columns="from_run"), su.drop(columns="from_run")
+    u["capture_date_verified"] = u.snapshot.isin(set(su[su._verified].source))
+    u, su = u.drop(columns="from_run"), su.drop(columns=["from_run", "_verified"])
     u.to_csv(f"{out}/lot_size_vs_nse_files_union.csv", index=False, lineterminator="\n")
     su.to_csv(f"{out}/lot_size_snapshots_union.csv", index=False, lineterminator="\n")
     d = u[u.result == "discrepancy"]
