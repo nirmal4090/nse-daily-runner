@@ -1276,7 +1276,7 @@ def manifest7():
         "validation_report_version": RESEARCH_VERSION, "validation_report_sha256": osha("validation/phase7_tests.csv"),
         "determinism_report_sha256": osha("determinism/determinism_report.csv"),
         "build_timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "rebuild_recipe": "repair_7.yml at runner_commit: open_items -> pin_derived -> build -> validate7 -> indep7 -> manifest7; determinism7 re-runs 7-1 at its own commits",
+        "rebuild_recipe": "repair_7.yml at runner_commit: open_items -> pin_derived -> build -> validate7 -> indep7 -> manifest7; determinism7 self re-runs each task at its own commit",
         "python": platform.python_version(), "pandas": pd.__version__, "pyarrow": __import__("pyarrow").__version__,
         "hf_revision_outputs_read": head, "outputs": len(bm), "determinism_recheck_in_job": det,
         "unavailable_fields": {k: "not produced yet when this manifest was built" for k in ("determinism_report_sha256", "validation_report_sha256")
@@ -1300,7 +1300,7 @@ def manifest7():
 
 # ---------------------------------------------------------------------------------------------------------------- 7-1.1 Task 2
 # build_report.json records no commit: the GitHub run whose outputs were published ran at these commits
-BUILD_COMMIT = {"research/7-1.1": "7c1fdf5", "research/7-1.2": "96b2543"}   # 7-1.2: run 48708705546
+BUILD_COMMIT = {"research/7-1.1": "7c1fdf5", "research/7-1.2": "50b167e"}   # 7-1.2: run 48816836479
 
 
 SELF_NOT_BUILD = ("manifests/build_manifest", "validation/old_vs_new", "determinism/", "independent/")
