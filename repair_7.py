@@ -1259,6 +1259,10 @@ def manifest7():
 
 
 # ---------------------------------------------------------------------------------------------------------------- 7-1.1 Task 2
+# build_report.json records no commit: the GitHub run whose outputs were published ran at these commits
+BUILD_COMMIT = {"research/7-1.1": "7c1fdf5", "research/7-1.2": "ba4f1ad"}   # 7-1.2: run 48685987760
+
+
 def determinism7():
     """Re-run every 7-1 task at the runner commit that produced it (dry run: nothing written to HF), from the same locked
     inputs, and compare all published research/7-1 files. Report under research/7-1.1/determinism/."""
@@ -1267,7 +1271,8 @@ def determinism7():
     import determinism7 as D
     api, rid = hf_sync.api, hf_sync.repo_id()
     head = api.dataset_info(rid).sha
-    base = f"research/{BASE_VERSION}"
+    self_ = len(sys.argv) > 2 and sys.argv[2] == "self"   # 7-1.2: re-run this version's own tasks
+    base = HFOUT if self_ else f"research/{BASE_VERSION}"
     pub = sorted(f.path for f in api.list_repo_tree(rid, base, repo_type="dataset", recursive=True, revision=head) if getattr(f, "size", None) is not None)
     dl = lambda p_: retry(hf_hub_download, rid, p_, repo_type="dataset", token=api.token, revision=head, cache_dir="/tmp/r7det_pub")
     lock = json.load(open(dl(f"{base}/manifests/input_lock.json")))
@@ -1277,11 +1282,13 @@ def determinism7():
            "validate7": json.load(open(dl(f"{base}/validation/phase7_tests_summary.json"))).get("runner_commit"),
            "manifest7": json.load(open(dl(f"{base}/manifests/build_manifest.json"))).get("runner_commit")}
     # build_report.json records no commit: GitHub run 48647706767 (the build whose outputs were published) ran at 7c1fdf5
-    rec["build"] = subprocess.check_output(["git", "rev-parse", "7c1fdf5"], text=True).strip()
+    rec["build"] = subprocess.check_output(["git", "rev-parse", BUILD_COMMIT.get(base, "7c1fdf5")], text=True).strip()
+    if self_:   # 7-1.2 lock was made by pin_derived (base lock + added files)
+        rec["pin_derived"] = rec.pop("pin")
     env_orig = json.load(open(dl(f"{base}/manifests/build_manifest.json")))
     rows, runs = [], []
     produced = {}
-    for task in ("open_items", "pin", "build", "validate7", "manifest7"):
+    for task in [t_ for t_ in ("open_items", "pin", "pin_derived", "build", "validate7", "manifest7") if t_ in rec]:
         c = rec[task]
         wt, scratch = f"/tmp/wt_{task}", f"/tmp/det_{task}"
         subprocess.run(["git", "worktree", "add", "--detach", wt, c], check=True, capture_output=True)
@@ -1311,7 +1318,7 @@ def determinism7():
     rep = pd.DataFrame(rows)
     os.makedirs(f"{OUT}/determinism", exist_ok=True)
     rep.to_csv(f"{OUT}/determinism/determinism_report.csv", index=False, lineterminator="\n")
-    summ = {"base_version": BASE_VERSION, "files_published": len(pub), "files_compared": int((rep.cause != "NOT_REBUILT").sum()),
+    summ = {"base_version": base, "files_published": len(pub), "files_compared": int((rep.cause != "NOT_REBUILT").sum()),
             "byte_identical": int(rep.byte_identical.fillna(False).sum()),
             "logical_equal": int(rep.get("logical_equal", pd.Series(dtype=bool)).fillna(False).astype(bool).sum()),
             "by_cause": {k: int(v) for k, v in rep.cause.value_counts().items()}, "unexplained": rep[rep.cause.astype(str).str.contains("UNEXPLAINED|NOT_REBUILT")].file.tolist(),
@@ -1322,7 +1329,7 @@ def determinism7():
             "volatile_declared": {**D.VOLATILE_JSON, **{f"{k}:{c}": v for k, cols in D.VOLATILE_COLS.items() for c, v in cols.items()}}}
     json.dump(summ, open(f"{OUT}/determinism/determinism_summary.json", "w"), indent=1)
     _commit([f"{OUT}/determinism/determinism_report.csv", f"{OUT}/determinism/determinism_summary.json"],
-            f"phase 7 ({RESEARCH_VERSION}): determinism re-run of all {BASE_VERSION} outputs")
+            f"phase 7 ({RESEARCH_VERSION}): determinism re-run of all {base} outputs")
     print(json.dumps({k: summ[k] for k in ("files_published", "files_compared", "byte_identical", "logical_equal", "by_cause")}))
     print(json.dumps({"unexplained": len(summ["unexplained"]), "rebuilt_not_published": len(extra)}))
 
@@ -1423,7 +1430,8 @@ def review72():
 EXPECTED_712_CHANGES = {
     "open_items/research_open_items.csv": "register 7-1.2: OI-PL-005 OPEN->RESOLVED, 5 new items, text/count updates, new owner_next_action column",
     "returns/return_exclusions.csv": "K1-2: shared-ISIN symbols excluded; table now covers SM/ST series; mapping_status values extended",
-    "build_report.json": "version, lock hash and new report sections",
+    "reports/build_report.json": "version, lock hash, rule K1-2 and new report sections (universe_evidence, factor_links_outside_continuity, lot_discrepancies)",
+    "open_items/summary.json": "register 7-1.2 counts (72 items) and runner commit",
 }
 NEW_712_FILES = {
     "universe/absence_evidence.csv": "new: corroborating NSE evidence for absent_unknown rows (statuses unchanged)",
@@ -1432,7 +1440,9 @@ NEW_712_FILES = {
     "corporate_actions/factor_links_outside_continuity.csv": "new: 6C-2 symbols scaled through a shared ISIN only",
     "validation/k1_table_7-1.1_vs_7-1.2.csv": "new: row-level K1 table difference",
 }
-VERSION_FILES = ("manifests/", "validation/", "lineage/")
+VERSION_FILES = ("manifests/", "validation/", "lineage/", "determinism/", "independent/")
+COMPARE_KEYS = {"returns/return_exclusions.csv": ["event_id", "series"], "open_items/research_open_items.csv": ["issue_id"],
+                "validation/phase7_tests.csv": ["name"], "manifests/exclusion_manifest.csv": ["dataset", "key", "operation"]}
 
 
 def compare712():
@@ -1456,7 +1466,7 @@ def compare712():
     rows, files = [], []
     for rel in sorted(set(old) | set(new)):
         r = {"file": rel, "status": "", "old_rows": "", "new_rows": "", "rows_only_old": "", "rows_only_new": "",
-             "columns_added": "", "columns_removed": "", "explanation": ""}
+             "columns_added": "", "columns_removed": "", "keys_only_old": "", "keys_only_new": "", "columns_changed": "", "explanation": ""}
         if rel not in new:
             r["status"] = "removed"
         elif rel not in old:
@@ -1480,6 +1490,14 @@ def compare712():
                 so, sn = set(ko), set(kn)
                 only_o, only_n = fo[~ko.isin(sn).values], fn_[~kn.isin(so).values]
                 r["rows_only_old"], r["rows_only_new"] = len(only_o), len(only_n)
+                key = COMPARE_KEYS.get(rel)
+                if key and all(k in fo.columns and k in fn_.columns for k in key):
+                    mo, mn = fo.set_index(key), fn_.set_index(key)
+                    both = mo.index.intersection(mn.index)
+                    r["keys_only_old"], r["keys_only_new"] = len(mo.index.difference(mn.index)), len(mn.index.difference(mo.index))
+                    if mo.index.is_unique and mn.index.is_unique:
+                        r["columns_changed"] = "|".join(f"{c}:{int((mo.loc[both, c] != mn.loc[both, c]).sum())}" for c in common
+                                                        if c not in key and (mo.loc[both, c] != mn.loc[both, c]).any())
                 if len(only_o) or len(only_n) or r["columns_added"] or r["columns_removed"]:
                     d = pd.concat([only_o.assign(_side="only_7-1.1"), only_n.assign(_side="only_7-1.2")], ignore_index=True)
                     fp = f"{OUT}/validation/old_vs_new_rows/{rel.replace('/', '__').rsplit('.', 1)[0]}.csv"
