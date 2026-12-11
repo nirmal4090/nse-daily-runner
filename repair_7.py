@@ -1420,5 +1420,106 @@ def review72():
     print(json.dumps(cnt, default=str)[:3000])
 
 
+EXPECTED_712_CHANGES = {
+    "open_items/research_open_items.csv": "register 7-1.2: OI-PL-005 OPEN->RESOLVED, 5 new items, text/count updates, new owner_next_action column",
+    "returns/return_exclusions.csv": "K1-2: shared-ISIN symbols excluded; table now covers SM/ST series; mapping_status values extended",
+    "build_report.json": "version, lock hash and new report sections",
+}
+NEW_712_FILES = {
+    "universe/absence_evidence.csv": "new: corroborating NSE evidence for absent_unknown rows (statuses unchanged)",
+    "universe/spell_end_evidence.csv": "new: NSE suspension-list evidence at spell ends (statuses unchanged)",
+    "fo_reference/lot_discrepancies.csv": "new: 57 lot discrepancies with cause class (lot values unchanged)",
+    "corporate_actions/factor_links_outside_continuity.csv": "new: 6C-2 symbols scaled through a shared ISIN only",
+    "validation/k1_table_7-1.1_vs_7-1.2.csv": "new: row-level K1 table difference",
+}
+VERSION_FILES = ("manifests/", "validation/", "lineage/")
+
+
+def compare712():
+    """7-1.1 vs 7-1.2 output comparison (file, row and column level) and byte check that research/7-1 and research/7-1.1 are unchanged."""
+    api, rid = hf_sync.api, hf_sync.repo_id()
+    head = api.dataset_info(rid).sha
+    get = lambda p_: retry(hf_hub_download, rid, p_, repo_type="dataset", token=api.token, revision=head, cache_dir="/tmp/r7c")
+    tree = lambda d, rev=head: {f.path.split(f"{d}/", 1)[1]: (f.lfs.sha256 if getattr(f, "lfs", None) else f.blob_id)
+                                for f in api.list_repo_tree(rid, d, repo_type="dataset", recursive=True, revision=rev) if getattr(f, "size", None) is not None}
+    old, new = tree(f"research/{BASE_VERSION}"), tree(HFOUT)
+    os.makedirs(f"{OUT}/validation/old_vs_new_rows", exist_ok=True)
+
+    def frame(path):
+        lp = get(path)
+        if lp.endswith(".csv"):
+            return pd.read_csv(lp, dtype=str, keep_default_na=False)
+        if lp.endswith(".parquet"):
+            return pd.read_parquet(lp).astype(str)
+        return None
+
+    rows, files = [], []
+    for rel in sorted(set(old) | set(new)):
+        r = {"file": rel, "status": "", "old_rows": "", "new_rows": "", "rows_only_old": "", "rows_only_new": "",
+             "columns_added": "", "columns_removed": "", "explanation": ""}
+        if rel not in new:
+            r["status"] = "removed"
+        elif rel not in old:
+            r["status"] = "added"
+        else:
+            o_sha, n_sha = sha(get(f"research/{BASE_VERSION}/{rel}")), sha(get(f"{HFOUT}/{rel}"))
+            r["status"] = "identical" if o_sha == n_sha else "changed"
+        if r["status"] in ("changed", "added", "removed") and rel.endswith((".csv", ".parquet")):
+            fo = frame(f"research/{BASE_VERSION}/{rel}") if rel in old else None
+            fn_ = frame(f"{HFOUT}/{rel}") if rel in new else None
+            if fo is not None:
+                r["old_rows"] = len(fo)
+            if fn_ is not None:
+                r["new_rows"] = len(fn_)
+            if fo is not None and fn_ is not None:
+                r["columns_added"] = "|".join(c for c in fn_.columns if c not in fo.columns)
+                r["columns_removed"] = "|".join(c for c in fo.columns if c not in fn_.columns)
+                common = [c for c in fo.columns if c in fn_.columns]
+                ko = fo[common].apply(lambda x: "\x1f".join(x), axis=1) if len(fo) else pd.Series(dtype=str)
+                kn = fn_[common].apply(lambda x: "\x1f".join(x), axis=1) if len(fn_) else pd.Series(dtype=str)
+                so, sn = set(ko), set(kn)
+                only_o, only_n = fo[~ko.isin(sn).values], fn_[~kn.isin(so).values]
+                r["rows_only_old"], r["rows_only_new"] = len(only_o), len(only_n)
+                if len(only_o) or len(only_n) or r["columns_added"] or r["columns_removed"]:
+                    d = pd.concat([only_o.assign(_side="only_7-1.1"), only_n.assign(_side="only_7-1.2")], ignore_index=True)
+                    fp = f"{OUT}/validation/old_vs_new_rows/{rel.replace('/', '__').rsplit('.', 1)[0]}.csv"
+                    d.to_csv(fp, index=False)
+                    files.append(fp)
+        if r["status"] == "identical":
+            r["explanation"] = "unchanged"
+        elif rel in EXPECTED_712_CHANGES:
+            r["explanation"] = EXPECTED_712_CHANGES[rel]
+        elif rel in NEW_712_FILES and r["status"] == "added":
+            r["explanation"] = NEW_712_FILES[rel]
+        elif rel.startswith(VERSION_FILES):
+            r["explanation"] = "version-specific (manifest/validation/lineage records for 7-1.2)"
+        else:
+            r["explanation"] = "UNEXPLAINED"
+        rows.append(r)
+    cmp_ = pd.DataFrame(rows)
+    files.append(_write(cmp_, "validation/old_vs_new_files.csv"))
+
+    # immutability: research/7-1 and research/7-1.1 at HEAD vs the last commit before any 7-1.2 write
+    commits = list(api.list_repo_commits(rid, repo_type="dataset", revision=head))
+    idx = max(i for i, c in enumerate(commits) if "7-1.2" in (c.title or ""))
+    pre = commits[idx + 1].commit_id
+    imm = {}
+    for d in ("research/7-1", f"research/{BASE_VERSION}"):
+        a, b = tree(d, pre), tree(d)
+        imm[d] = {"files_before": len(a), "files_now": len(b), "changed": sum(1 for k in a if k in b and a[k] != b[k]),
+                  "removed": len(set(a) - set(b)), "added": len(set(b) - set(a))}
+    # 7-1.1 file hashes vs its own build manifest
+    bm = pd.read_csv(get(f"research/{BASE_VERSION}/manifests/build_manifest.csv"), dtype=str, keep_default_na=False)
+    imm["manifest_7-1.1_hash_mismatch"] = sum(1 for r in bm.to_dict("records") if sha(get(r["path"])) != r["sha256"])
+    imm["pre_7-1.2_revision"] = pre
+    summ = {"head": head, "by_status": cmp_.status.value_counts().to_dict(),
+            "unexplained": cmp_[cmp_.explanation == "UNEXPLAINED"].file.tolist(), "immutability": imm}
+    json.dump(summ, open(f"{OUT}/validation/old_vs_new_summary.json", "w"), indent=1, default=str)
+    files.append(f"{OUT}/validation/old_vs_new_summary.json")
+    _commit(files, "research 7-1.2: old-vs-new comparison and immutability check")
+    print(json.dumps({"by_status": summ["by_status"], "unexplained": len(summ["unexplained"]),
+                      "immutability": {k: v for k, v in imm.items() if k != "pre_7-1.2_revision"}}, default=str))
+
+
 if __name__ == "__main__":
-    {"open_items": open_items, "pin": pin, "pin_derived": pin_derived, "build": build, "validate7": validate7, "manifest7": manifest7, "determinism7": determinism7, "indep7": indep7, "lotstats": lotstats, "verify_manifest": verify_manifest, "review72": review72}[sys.argv[1]]()
+    {"open_items": open_items, "pin": pin, "pin_derived": pin_derived, "build": build, "validate7": validate7, "manifest7": manifest7, "determinism7": determinism7, "indep7": indep7, "lotstats": lotstats, "verify_manifest": verify_manifest, "review72": review72, "compare712": compare712}[sys.argv[1]]()
