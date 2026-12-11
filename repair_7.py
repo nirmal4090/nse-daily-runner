@@ -13,8 +13,8 @@ from huggingface_hub import hf_hub_download, CommitOperationAdd
 import hf_sync
 from repair_fo import retry
 
-RESEARCH_VERSION = "7-1.1"
-BASE_VERSION = "7-1"
+RESEARCH_VERSION = "7-1.2"
+BASE_VERSION = "7-1.1"
 HFOUT = f"research/{RESEARCH_VERSION}"
 OUT = "r7"
 STATUSES = {"OPEN", "UNDER_REVIEW", "ACCEPTED_LIMITATION", "RESOLVED", "RESEARCH_BLOCKED", "SUPERSEDED"}
@@ -24,7 +24,7 @@ FIELDS = ["issue_id", "phase_origin", "dataset", "issue_category", "description"
           "affected_record_count", "count_basis", "source_evidence", "source_file_references", "source_hashes", "current_status",
           "materiality", "materiality_reason", "affected_research_types", "required_loader_action", "exclusion_policy",
           "resolution_criteria", "resolution_evidence", "legacy_issue_ids", "phase2_checks", "count_check", "created_at",
-          "updated_at", "reviewed_by", "review_date"]
+          "updated_at", "reviewed_by", "review_date", "owner_next_action"]
 
 
 def sha(p):
@@ -87,6 +87,11 @@ def build_item(it, now):
     row["legacy_issue_ids"] = ";".join(it.get("legacy", []))
     row["phase2_checks"] = ";".join(it.get("p2", []))
     row["updated_at"] = now
+    st_ = it.get("current_status")
+    row["owner_next_action"] = it.get("next_action") or (
+        "None." if st_ in ("RESOLVED", "SUPERSEDED") else
+        "Owner: Nirmal (reviewer). Next: none unless a new authoritative source appears." if st_ == "ACCEPTED_LIMITATION" else
+        "Owner: Nirmal (reviewer). Next: obtain evidence meeting the resolution criteria.")
     refs, hashes, dates, syms, contracts, count, problems = [], [], [], set(), set(), 0, []
     for s in it.get("sel", []):
         refs.append(s["file"])
@@ -288,9 +293,13 @@ def load_lock(version=None):
     return json.load(open(p))
 
 
+ADDED_REFERENCES = ("open_items", "nse_suspended_list", "lot_nse_comparisons", "lot_nse_snapshots")   # 7-1.2 additions to the base lock
+
+
 def pin_derived():
-    """7-1.1 input lock = the 7-1 lock unchanged (same HF revision, cutoff, files, hashes) plus the 7-1.1 register, which is
-    pinned at the revision where it was committed (per-file `revision`). No market-data input changes."""
+    """Derived input lock = the base version's lock unchanged (same HF revision, cutoff, files, hashes) plus the new register
+    and the 7-1.2 review evidence files, each pinned at the revision of its own last commit (per-file `revision`).
+    No market-data input changes; any changed base entry fails the job."""
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     from research import config as C
     from research import lockfile as LF
@@ -298,18 +307,22 @@ def pin_derived():
     body = json.dumps({k: v for k, v in base.items() if k != "lock_sha256"}, indent=1, sort_keys=True)
     assert base["lock_sha256"] == hashlib.sha256(body.encode()).hexdigest(), "base lock seal broken"
     api, rid = hf_sync.api, hf_sync.repo_id()
-    p = C.REFERENCE_FILES["open_items"]
-    info = api.get_paths_info(rid, [p], repo_type="dataset", expand=True)
-    rev = info[0].last_commit.oid
-    d = LF.describe_csv(_fetcher(rev)(p), "date")
-    d.update(dataset="reference", name="open_items", revision=rev)
     lock = {k: v for k, v in base.items() if k not in ("lock_sha256",)}
     lock["files"] = dict(base["files"])
-    lock["files"][p] = d
+    added = {}
+    for name in ADDED_REFERENCES:
+        p = C.REFERENCE_FILES[name]
+        info = api.get_paths_info(rid, [p], repo_type="dataset", expand=True)
+        rev = info[0].last_commit.oid
+        d = LF.describe_csv(_fetcher(rev)(p), "date")
+        d.update(dataset="reference", name=name, revision=rev)
+        lock["files"][p] = d
+        added[name] = rev[:12]
     lock.update(research_version=C.RESEARCH_VERSION, base_research_version=BASE_VERSION, base_lock_sha256=base["lock_sha256"],
                 runner_commit=os.environ.get("GITHUB_SHA", ""), created_utc=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                derivation="7-1 lock unchanged + 7-1.1 open-items register at its own revision")
-    changed = [k for k in base["files"] if base["files"][k] != lock["files"][k]]
+                derivation=f"{BASE_VERSION} lock unchanged + {C.RESEARCH_VERSION} register + review evidence files, each at its own revision")
+    keep_same = [k for k in base["files"] if k != C.REFERENCE_FILES["open_items"].replace(C.RESEARCH_VERSION, BASE_VERSION)]
+    changed = [k for k in keep_same if base["files"][k] != lock["files"][k]]
     problems = list(base.get("problems", []))
     if changed:
         problems.append(f"base entries changed: {changed}")
@@ -317,9 +330,9 @@ def pin_derived():
     lock["lock_sha256"] = hashlib.sha256(json.dumps(lock, indent=1, sort_keys=True).encode()).hexdigest()
     os.makedirs(f"{OUT}/manifests", exist_ok=True)
     json.dump(lock, open(f"{OUT}/manifests/input_lock.json", "w"), indent=1, sort_keys=True)
-    _commit([f"{OUT}/manifests/input_lock.json"], f"phase 7 ({C.RESEARCH_VERSION}): input lock derived from 7-1 lock {base['lock_sha256'][:12]}")
+    _commit([f"{OUT}/manifests/input_lock.json"], f"phase 7 ({C.RESEARCH_VERSION}): input lock derived from {BASE_VERSION} lock {base['lock_sha256'][:12]}")
     print(json.dumps({"files": len(lock["files"]), "base_files": len(base["files"]), "base_entries_changed": len(changed),
-                      "register_revision": rev[:12], "problems": len(problems)}))
+                      "added_revisions": added, "problems": len(problems)}))
     if problems:
         sys.exit(1)
 
@@ -367,6 +380,7 @@ def build():
     obs = pd.concat([ld._parquet("cm", y, ["date", "symbol", "series", "isin"]) for y in C.DATASETS["cm"]["years"]], ignore_index=True)
     allser = obs.groupby("series").size()
     rep["cm_rows_by_series_top"] = {k: int(v) for k, v in allser.sort_values(ascending=False).head(15).items()}
+    obs_k1 = obs[obs.series.isin(list(C.DEFAULT_SERIES) + ["SM", "ST"])][["date", "symbol", "series"]]   # 7-1.2: K1 table covers SME series too
     obs = obs[obs.series.isin(C.DEFAULT_SERIES)]
     q = ld.table("cm_spike_quarantine")
     rr = ld.table("register_records")
@@ -411,6 +425,28 @@ def build():
                        "nontraded_status": {k: int(v) for k, v in daily.status.value_counts().items()},
                        "symbols_in_delisted_list_observed": int(spells.symbol.isin(delisted).sum())}
 
+    # ---------------- 7-1.2 universe evidence (statuses unchanged; evidence attached only)
+    unk = daily[daily.status == "absent_unknown_reason"][["date", "symbol", "series"]]
+    dpres = []
+    for y in C.DATASETS["delivery"]["years"]:
+        if y > int(lock["cutoff_date"][:4]):
+            continue
+        d_ = ld._parquet("delivery", y, ["date", "symbol", "series"])
+        d_ = d_.assign(date=d_.date.astype(str).str[:10])
+        dpres.append(d_.merge(unk[unk.date.str[:4] == str(y)], on=["date", "symbol", "series"], how="inner"))
+    dpres = pd.concat(dpres, ignore_index=True) if dpres else pd.DataFrame(columns=["date", "symbol", "series"])
+    sl = ld.table("nse_suspended_list")
+    sl.columns = [c.strip() for c in sl.columns]
+    sus = pd.DataFrame({"symbol": sl.Symbol.str.strip(),
+                        "suspension_date": pd.to_datetime(sl["Date of Suspension"].str.strip(), format="%d-%b-%y", errors="coerce").dt.strftime("%Y-%m-%d")})
+    aev, sev = pit.absence_evidence(unk, sus.dropna(), dpres, spells)
+    files += [_write(aev, "universe/absence_evidence.csv"), _write(sev[sev.end_evidence != ""], "universe/spell_end_evidence.csv")]
+    rep["universe_evidence"] = {"absent_unknown_reason": len(unk), "rows_with_evidence": len(aev),
+                                "by_evidence_class": {k: int(v) for k, v in aev.evidence_class.value_counts().items()},
+                                "spells_with_end_evidence": int((sev.end_evidence != "").sum()),
+                                "suspension_list_rows": len(sl), "suspension_dates_parsed": int(sus.suspension_date.notna().sum()),
+                                "status_changes": 0}
+
     # ---------------- 7B index membership
     mem = ld.table("nifty50_membership")
     mt = pit.membership_table(mem, sessions)
@@ -438,7 +474,7 @@ def build():
     files.append(_write(pd.DataFrame(cov), "membership/index_coverage_matrix.csv"))
 
     # ---------------- 7C K1 return-level exclusion table (full history; the loader applies the same rule on every returns() call)
-    obs_q = obs[[(d, sy, se) not in quarantined for d, sy, se in zip(obs.date, obs.symbol, obs.series)]][["date", "symbol", "series"]]
+    obs_q = obs_k1[[(d, sy, se) not in quarantined for d, sy, se in zip(obs_k1.date, obs_k1.symbol, obs_k1.series)]]
     k1ev = ld.return_exclusion_events()
     k1 = pit.return_exclusion_table(k1ev, obs_q, sessions, dict(zip(sm.symbol, sm.security_id)))
     files.append(_write(k1, "returns/return_exclusions.csv"))
@@ -448,7 +484,38 @@ def build():
                                    "applies_by_issue": {k: int(v) for k, v in k1[k1.applies].issue_id.value_counts().sort_index().items()},
                                    "not_applied_reasons": {k: int(v) for k, v in k1[~k1.applies].not_applied_reason.value_counts().items()},
                                    "mapping_unestablished": int((k1ev.mapping_status == "mapping_unestablished").sum()),
+                                   "mapping_status": {k: int(v) for k, v in k1ev.mapping_status.value_counts().items()},
+                                   "series_in_table": {k: int(v) for k, v in k1.series.astype(str).value_counts().items()},
                                    "rule": pit.K1_RULE}
+
+    # ---------------- 7-1.2 factor links outside approved continuity (OI-CA-014); factors unchanged
+    ufl = pit.unapproved_factor_links(ld.table("adjustment_factors"), cont)
+    xs = set(ufl.extra_symbol)
+    adj_x = []
+    for y in C.DATASETS["cm_adjusted"]["years"]:
+        a_ = ld._parquet("cm_adjusted", y, ["date", "symbol", "series", "adj_factor"])
+        adj_x.append(a_[a_.symbol.isin(xs)])
+    adj_x = pd.concat(adj_x, ignore_index=True)
+    adj_x["date"] = adj_x.date.astype(str).str[:10]
+    before, after = [], []
+    for r_ in ufl.to_dict("records"):
+        g_ = adj_x[adj_x.symbol == r_["extra_symbol"]]
+        exs_ = str(r_["ex_session"] or r_["ex_date"])
+        before.append(int((g_.date < exs_).sum()))
+        after.append(int((g_.date >= exs_).sum()))
+    ufl["extra_symbol_rows_before_ex_session"] = before
+    ufl["extra_symbol_rows_on_or_after_ex_session"] = after
+    ufl["factor_scales_extra_symbol_rows"] = (ufl.applied == "True") & (ufl.extra_symbol_rows_before_ex_session > 0)
+    ufl["extra_symbol_trades_across_ex_session"] = (ufl.extra_symbol_rows_before_ex_session > 0) & (ufl.extra_symbol_rows_on_or_after_ex_session > 0)
+    files.append(_write(ufl, "corporate_actions/factor_links_outside_continuity.csv"))
+    rep["factor_links_outside_continuity"] = {"pairs": len(ufl), "events": int(ufl[["event_symbol", "ex_date"]].drop_duplicates().shape[0]),
+                                              "pairs_applied": int((ufl.applied == "True").sum()), "extra_symbols": len(xs),
+                                              "rows_scaled": int(ufl[ufl.factor_scales_extra_symbol_rows].extra_symbol_rows_before_ex_session.sum()),
+                                              "pairs_trading_across_ex_session": int(ufl.extra_symbol_trades_across_ex_session.sum()),
+                                              "distinct_rows_with_factor_from_unapproved_link": int(sum(
+                                                  (adj_x[adj_x.symbol == x_].date < max(str(e_ or "") for e_ in g_.ex_session)).sum()
+                                                  for x_, g_ in ufl[ufl.applied == "True"].groupby("extra_symbol"))),
+                                              "factors_changed": 0}
 
     # ---------------- 7D corporate-action events
     cls = ld.table("ca_classification")
@@ -470,6 +537,11 @@ def build():
     lots = ld.table("lot_sizes")
     lots = lots.assign(lot_size_status=lots.verification_status.map(pit.LOT_STATUS).fillna("unresolved"))
     files.append(_write(lots, "fo_reference/lot_sizes.csv"))
+    ldisc = pit.lot_discrepancies(ld.table("lot_nse_comparisons"), ld.table("lot_nse_snapshots"), lots)
+    files.append(_write(ldisc, "fo_reference/lot_discrepancies.csv"))
+    rep["lot_discrepancies"] = {"rows": len(ldisc), "contracts": int(ldisc[["symbol", "contract_month"]].drop_duplicates().shape[0]),
+                                "symbols": int(ldisc.symbol.nunique()), "by_cause": {k: int(v) for k, v in ldisc.cause.value_counts().items()},
+                                "archive_content_date_uncertain": int(ldisc.archive_content_date_uncertain.sum()), "stored_values_changed": 0}
     futd, cm_rows = [], []
     for y in C.DATASETS["fo"]["years"]:
         f = ld.fo(f"{y}-01-01", min(f"{y}-12-31", lock["cutoff_date"]), columns=["date", "instrument", "symbol", "expiry", "strike", "option_type", "contracts", "label"])
@@ -769,7 +841,7 @@ def validate7():
         part = ap[ap.return_end_date.str[:4] == y]
         syms = sorted(set(part.symbol))
         start_ = part.previous_observation_date.min()   # long gaps: start where the earliest interval starts
-        rr = ldk.returns(start_, min(f"{y}-12-31", cutoff), symbols=syms)
+        rr = ldk.returns(start_, min(f"{y}-12-31", cutoff), series=list(C.DEFAULT_SERIES) + ["SM", "ST"], symbols=syms)   # 7-1.2 table covers SM/ST
         rr = rr[rr.date.str[:4] == y]
         hit = set(zip(rr[rr.return_exclusions != ""].symbol, rr[rr.return_exclusions != ""].series, rr[rr.return_exclusions != ""].prev_date, rr[rr.return_exclusions != ""].date))
         tab = set(zip(part.symbol, part.series, part.previous_observation_date, part.return_end_date))
@@ -873,16 +945,151 @@ def validate7():
                   "q1_exclusions_by_issue": {k: int(v) for k, v in pd.Series([x["issue_id"] for x in lq.manifest()["return_exclusion_log"] if x["status"] == "applied"]).value_counts().items()},
                   "q1_not_applied": [x for x in lq.manifest()["return_exclusion_log"] if x["status"] != "applied"][:200]}
 
+    v12 = _validate712(t, lock, fetch, ack, k1, rd, L, C, pit)
     df = pd.DataFrame(t.rows)
     os.makedirs(f"{OUT}/validation", exist_ok=True)
     df.to_csv(f"{OUT}/validation/phase7_tests.csv", index=False)
     man = ld.manifest()
     json.dump({"tests": len(df), "passed": int(df.passed.sum()), "failed": df[~df.passed].name.tolist(), "hf_revision": rev, "cutoff": cutoff,
                "lock_sha256": lock["lock_sha256"], "runner_commit": os.environ.get("GITHUB_SHA", ""), "query_manifest": man,
-               "query_restriction_result": res, "k1": k1_summary}, open(f"{OUT}/validation/phase7_tests_summary.json", "w"), indent=1, default=str)
-    _commit([f"{OUT}/validation/phase7_tests.csv", f"{OUT}/validation/phase7_tests_summary.json", f"{OUT}/validation/k1_q1_before_after.csv"],
+               "query_restriction_result": res, "k1": k1_summary, "v712": v12}, open(f"{OUT}/validation/phase7_tests_summary.json", "w"), indent=1, default=str)
+    _commit([f"{OUT}/validation/phase7_tests.csv", f"{OUT}/validation/phase7_tests_summary.json", f"{OUT}/validation/k1_q1_before_after.csv",
+             f"{OUT}/validation/k1_table_7-1.1_vs_7-1.2.csv"],
             f"phase 7 ({RESEARCH_VERSION}): executable tests and validation")
     print(json.dumps({"tests": len(df), "passed": int(df.passed.sum()), "failed": df[~df.passed].name.tolist()}))
+
+
+def _validate712(t, lock, fetch, ack, k1, rd, L, C, pit):
+    """7-1.2 real-data tests (V12-xx). Expected values come from the 7-1.1 outputs and the base lock, not from the code under test."""
+    from research import open_items_spec as SP, access_policy as AP
+    base = load_lock(BASE_VERSION)
+    o711 = lambda rel: retry(hf_hub_download, hf_sync.repo_id(), f"research/{BASE_VERSION}/{rel}", repo_type="dataset", token=hf_sync.api.token, cache_dir="/tmp/r7b")
+    r711 = lambda rel: pd.read_csv(o711(rel), dtype=str, keep_default_na=False)
+    res = {}
+    # V12-01 cutoff and base inputs unchanged
+    t.add("V12-01 cutoff not advanced", "v712", f"{base['cutoff_date']} (= base) and 2026-12-04", lock["cutoff_date"],
+          lock["cutoff_date"] == base["cutoff_date"] == "2026-12-04", "input_lock.json vs base lock", "CRITICAL")
+    changed = [k for k in base["files"] if lock["files"].get(k) != base["files"][k]]
+    added = sorted(set(lock["files"]) - set(base["files"]))
+    t.add("V12-02 every base input unchanged (raw files, factors, continuity, lots)", "v712", f"{len(base['files'])} identical; added = register + 3 evidence files",
+          f"{len(changed)} changed; added {added}", not changed and len(added) == 4, "input_lock.json vs base lock", "CRITICAL")
+    # V12-03 GATECH / STAMPEDE
+    lg = L.ResearchLoader(lock, fetch, overrides=ack, run_id="validate7-V12-03")
+    px = lg.cm("2016-07-01", "2023-12-31", symbols=["GATECH", "STAMPEDE"])
+    fa = lg.table("adjustment_factors")
+    g = fa[(fa.symbol == "GATECH") & (fa.ex_date == "2017-01-10")]
+    raw = pd.concat([lg._parquet("cm", y, ["date", "symbol", "series", "close"]) for y in range(2016, 2024)])
+    raw = raw[raw.symbol.isin(["GATECH", "STAMPEDE"])]
+    mm = px.merge(raw, on=["date", "symbol", "series"])
+    ok3 = len(g) == 1 and g.applied.iloc[0] == "False" and (px.adjustment_factor == 1.0).all() and len(mm) == len(px) and (mm.raw_close == mm.close).all()
+    t.add("V12-03 GATECH factor not applied; STAMPEDE and GATECH prices unchanged", "v712", "applied False; factor 1 on every row; raw = cm_unified",
+          f"applied {g.applied.tolist()}; rows {len(px)}; factor!=1 {int((px.adjustment_factor != 1).sum())}; raw equal {bool((mm.raw_close == mm.close).all())}",
+          ok3, "adjustment_factors.csv; cm_adjusted 2016-2023; cm_unified", "CRITICAL")
+    rr = lg.returns("2017-01-01", "2017-01-31", symbols=["STAMPEDE"])
+    st = rr[(rr.series == "EQ") & (rr.prev_date < "2017-01-10") & (rr.date >= "2017-01-10")]
+    ev = lg.return_exclusion_events()
+    ms = ev[(ev.event_symbol == "GATECH") & (ev.symbol == "STAMPEDE")].mapping_status.tolist()
+    t.add("V12-04 K1-2 excludes the STAMPEDE return across 2017-01-10 without joining histories", "v712",
+          "excluded:OI-CA-003; mapping isin_shared_in_cm_continuity_not_approved; GATECH has no 2017 rows",
+          f"{st.return_status.tolist()} {ms}; GATECH rows in 2017: {int(((px.symbol == 'GATECH') & (px.date < '2018-01-01')).sum())}",
+          len(st) == 1 and st.return_status.iloc[0] == "excluded:OI-CA-003" and ms == ["isin_shared_in_cm_continuity_not_approved"]
+          and not ((px.symbol == "GATECH") & (px.date < "2018-01-01")).any(), "loader.returns + return_exclusion_events", "CRITICAL")
+    # V12-05 K1 symbol set = factor apply_symbols for every unapplied K1 event
+    cont = lg.table("symbol_continuity")
+    root = pit.linked_root(cont)
+    bad5 = []
+    for r_ in fa[fa.status.str.contains("|".join(p_ for _, p_, _ in pit.K1_FACTOR_ISSUES), regex=True)].to_dict("records"):
+        want = set(x for x in r_["apply_symbols"].split("|") if x) | {r_["symbol"]}
+        got = ev[(ev.event_symbol == r_["symbol"]) & (ev.event_date == (r_["ex_session"] or r_["ex_date"]))]
+        if set(got.symbol) != want or (r_["isin"] and (got.mapping_status == "mapping_unestablished").any()):
+            bad5.append(f"{r_['symbol']} {r_['ex_date']}")
+    t.add("V12-05 return exclusions and factor application use the same symbols", "v712", "0 events where K1 symbols differ from apply_symbols",
+          f"{len(bad5)} {bad5[:5]}", not bad5, "adjustment_factors.csv vs return_exclusion_events()", "CRITICAL")
+    # V12-06 no K1 exclusion lost vs 7-1.1; every new one explained
+    k711 = r711("returns/return_exclusions.csv")
+    a11 = set(k711[k711.applies == "True"].exclusion_id)
+    k1s = k1.assign(applies=k1.applies.astype(str))
+    a12 = set(k1s[k1s.applies == "True"].exclusion_id)
+    new_ = k1s[k1s.exclusion_id.isin(a12 - a11)]
+    def _why(x):
+        if x["series"] in ("SM", "ST"):
+            return "7-1.2 table covers SM/ST series (loader already applied them on request)"
+        if x["mapping_status"] == "isin_shared_in_cm_continuity_not_approved":
+            return "K1-2: symbol joined to the event by 6C-2 through a shared CM ISIN"
+        return "UNEXPLAINED"
+    new_ = new_.assign(change="added", explanation=[_why(x) for x in new_.to_dict("records")])
+    lost = k711[k711.exclusion_id.isin(a11 - a12)].assign(change="lost", explanation="UNEXPLAINED")
+    cmp_tab = pd.concat([new_, lost], ignore_index=True)
+    os.makedirs(f"{OUT}/validation", exist_ok=True)
+    cmp_tab.to_csv(f"{OUT}/validation/k1_table_7-1.1_vs_7-1.2.csv", index=False, lineterminator="\n")
+    unex = int(cmp_tab.explanation.str.startswith("UNEXPLAINED").sum()) if len(cmp_tab) else 0
+    t.add("V12-06 no K1 exclusion lost; every added exclusion explained", "v712", "0 lost, 0 unexplained",
+          f"7-1.1 applied {len(a11)}, 7-1.2 applied {len(a12)}; added {len(new_)}; lost {len(lost)}; unexplained {unex}",
+          len(lost) == 0 and unex == 0, "validation/k1_table_7-1.1_vs_7-1.2.csv", "CRITICAL")
+    res["k1_table"] = {"applied_711": len(a11), "applied_712": len(a12), "added": len(new_), "lost": len(lost),
+                       "added_by_explanation": {k: int(v) for k, v in new_.explanation.value_counts().items()}}
+    # V12-07 SME: every SM/ST candidate applies only on its series; EQ/BE/BZ requests unaffected
+    sme = k1s[k1s.series.isin(["SM", "ST"]) & (k1s.applies == "True")]
+    bad7 = []
+    for e_ in sme.drop_duplicates("exclusion_id").head(40).to_dict("records"):
+        l7 = L.ResearchLoader(lock, fetch, overrides=ack, run_id="validate7-V12-07")
+        a_ = l7.returns(e_["previous_observation_date"], e_["return_end_date"], series=[e_["series"]], symbols=[e_["symbol"]])
+        b_ = l7.returns(e_["previous_observation_date"], e_["return_end_date"], symbols=[e_["symbol"]])
+        hit = a_[(a_.date == e_["return_end_date"]) & a_.return_exclusions.str.contains(e_["issue_id"])]
+        if len(hit) != 1 or (b_.return_exclusions != "").any():
+            bad7.append(e_["exclusion_id"])
+    t.add("V12-07 SME (SM/ST) exclusions applied when requested, never to EQ/BE/BZ", "v712", "0 problems",
+          f"{len(sme)} SM/ST exclusions; checked {min(len(sme), 40)}; problems {len(bad7)} {bad7[:3]}", len(sme) > 0 and not bad7,
+          "returns/return_exclusions.csv SM/ST rows vs loader.returns", "HIGH")
+    # V12-08 factor links outside continuity: listed, factors unchanged
+    ufl = rd("corporate_actions/factor_links_outside_continuity.csv")
+    rec = pit.unapproved_factor_links(fa, cont)
+    t.add("V12-08 every factor link outside approved continuity is listed", "v712", f"{len(rec)} pairs (recomputed)",
+          f"{len(ufl)} listed; applied {int((ufl.applied == 'True').sum())}", len(ufl) == len(rec) and set(zip(ufl.event_symbol, ufl.extra_symbol)) == set(zip(rec.event_symbol, rec.extra_symbol)),
+          "corporate_actions/factor_links_outside_continuity.csv vs pit.unapproved_factor_links", "HIGH")
+    # V12-09 lots: stored lot table identical to 7-1.1; 57 discrepancies registered
+    ld_ = rd("fo_reference/lot_discrepancies.csv")
+    same_lots = sha(o711("fo_reference/lot_sizes.csv")) == sha(retry(hf_hub_download, hf_sync.repo_id(), f"{HFOUT}/fo_reference/lot_sizes.csv", repo_type="dataset", token=hf_sync.api.token, cache_dir="/tmp/r7o", force_download=True))
+    cmpn = lg.table("lot_nse_comparisons")
+    t.add("V12-09 no lot value replaced; every dated discrepancy registered with a cause", "v712",
+          f"lot_sizes.csv identical to 7-1.1; {int((cmpn.result == 'discrepancy').sum())} rows; causes in the allowed set",
+          f"identical {same_lots}; {len(ld_)} rows; causes {ld_.cause.value_counts().to_dict()}",
+          same_lots and len(ld_) == int((cmpn.result == "discrepancy").sum()) and set(ld_.cause) <= set(pit.LOT_DISCREPANCY_CAUSES), "fo_reference/lot_discrepancies.csv", "CRITICAL")
+    res["lots"] = ld_.cause.value_counts().to_dict()
+    # V12-10 universe statuses unchanged; evidence only attached
+    same_u = sha(o711("universe/cm_universe_nontraded_days.parquet")) == sha(retry(hf_hub_download, hf_sync.repo_id(), f"{HFOUT}/universe/cm_universe_nontraded_days.parquet", repo_type="dataset", token=hf_sync.api.token, cache_dir="/tmp/r7o", force_download=True))
+    aev = rd("universe/absence_evidence.csv")
+    t.add("V12-10 universe statuses unchanged; evidence attached without reclassification", "v712", "nontraded_days identical to 7-1.1; evidence rows keep absent_unknown_reason",
+          f"identical {same_u}; evidence rows {len(aev)}; classifications {sorted(set(aev.classification))}",
+          same_u and set(aev.classification) <= {"absent_unknown_reason"}, "universe/absence_evidence.csv", "CRITICAL")
+    res["universe_evidence"] = aev.evidence_class.value_counts().to_dict()
+    # V12-11 register: every status change documented; nothing removed
+    o_old, o_new = r711("open_items/research_open_items.csv"), rd("open_items/research_open_items.csv")
+    so, sn = dict(zip(o_old.issue_id, o_old.current_status)), dict(zip(o_new.issue_id, o_new.current_status))
+    undoc = [i for i in so if i in sn and so[i] != sn[i] and SP.STATUS_CHANGES.get(i, (None, None))[:2] != (so[i], sn[i])]
+    removed = sorted(set(so) - set(sn))
+    added_ = sorted(set(sn) - set(so))
+    t.add("V12-11 every register status change documented; no item removed", "v712", f"0 undocumented; 0 removed; added {sorted(SP.NEW_ITEMS)}",
+          f"undocumented {undoc}; removed {removed}; added {added_}", not undoc and not removed and added_ == sorted(SP.NEW_ITEMS),
+          "open_items 7-1.1 vs 7-1.2", "CRITICAL")
+    miss = [r_["issue_id"] for r_ in o_new.to_dict("records") if not all(r_.get(k) for k in ("description", "root_cause", "materiality", "current_status",
+                                                                                         "exclusion_policy", "resolution_criteria", "owner_next_action"))]
+    t.add("V12-12 every register item has the required fields", "v712", "0 incomplete", f"{len(miss)} {miss[:5]}", not miss, "open_items 7-1.2", "HIGH")
+    # V12-13 lineage check and access scan
+    lr = L.ResearchLoader(lock, fetch, overrides=ack, run_id="validate7-V12-13")
+    lr.returns("2015-01-01", "2015-01-31", symbols=["INFY"])
+    from research import lineage as LN
+    recd = LN.run_record(lr, {"outcome": "APPROVED", "reasons": []}, {"datasets": ["cm_adjusted"]}, os.environ.get("GITHUB_SHA", ""), "V12-13")
+    prob = AP.verify_lineage(recd, lock)
+    tampered = dict(recd, q1_data_version=dict(recd["q1_data_version"], input_lock_sha256="0" * 64))
+    t.add("V12-13 official-run lineage check accepts a real run and rejects a wrong lock", "v712", "0 problems; tampered record rejected",
+          f"{prob}; tampered problems {len(AP.verify_lineage(tampered, lock))}", not prob and len(AP.verify_lineage(tampered, lock)) >= 1,
+          "research/access_policy.verify_lineage", "HIGH")
+    w = {x["issue_id"] for x in lr.manifest()["warnings"]}
+    t.add("V12-14 cm()/returns() runs record the OI-PL-007 warning and the K1 rule version", "v712", "OI-PL-007 and K1 in warnings; K1-2 in lineage",
+          f"{sorted(w & {'OI-PL-007', 'K1'})}; {recd['q7_point_in_time_rules'].get('k1_rule_version')}",
+          {"OI-PL-007", "K1"} <= w and recd["q7_point_in_time_rules"].get("k1_rule_version") == "K1-2", "loader.manifest; lineage.run_record", "HIGH")
+    return res
 
 
 # ---------------------------------------------------------------------------------------------------------------- 7H

@@ -32,9 +32,16 @@ IDXL = "index_level_research"
 OTHER = "other_datasets"
 
 N7 = "2026-12-10"   # created in Phase 7 (new item)
-REGISTER_VERSION = "7-1.1"
-REGISTER_UPDATED = "2026-12-10"   # updated_at for every item of this register version (deterministic; date, not build time)
-K1 = "Enforced from 7-1.1 by ResearchLoader.returns() (rule K1-1): "
+N72 = "2026-12-11"   # created in Phase 7-1.2
+REGISTER_VERSION = "7-1.2"
+REGISTER_UPDATED = "2026-12-11"
+# Every status change against the previous register version, with its reason (validate7 checks the published registers).
+STATUS_CHANGES = {
+    "OI-PL-005": ("OPEN", "RESOLVED", "Original loader defect fixed in 7-1.1 (K1 on the standard path, tests K1-00..K1-11 pass) and the reviewer "
+                  "approved 7-1.1 with K1 enforced; remaining risks moved to OI-PL-007 (returns from prices) and OI-PL-002 (raw access)."),
+}
+NEW_ITEMS = ("OI-PL-006", "OI-PL-007", "OI-CA-014", "OI-CA-015", "OI-UN-001")   # updated_at for every item of this register version (deterministic; date, not build time)
+K1 = "Enforced from 7-1.1 by ResearchLoader.returns() (rule K1-1; K1-2 from 7-1.2): "
 
 ITEMS = [
     # ------------------------------------------------------------------ corporate actions
@@ -66,7 +73,7 @@ ITEMS = [
 
     dict(issue_id="OI-CA-003", legacy=["P6C-factor_not_applied"], phase_origin="6C", dataset="corporate_actions",
          issue_category="corporate_action_factor_rejected",
-         description="24 Stage 1 events fail the ±35% boundary test and are not applied. The threshold stays unchanged (reviewer instruction).",
+         description="24 Stage 1 events fail the ±35% boundary test and are not applied. The threshold stays unchanged (reviewer instruction). 7-1.2: one of them, GATECH 2017-01-10 (bonus 1:4), was recorded by NSE under the current symbol; the shares then traded as STAMPEDE (see OI-CA-015).",
          root_cause="Price change on the ex-date is not closer to the NSE factor than to no adjustment, or the residual exceeds log(1.35); cause per event unknown.",
          affected_fields="adjusted_open;adjusted_high;adjusted_low;adjusted_close",
          sel=[dict(file=C6 + "adjustment_factors.csv", where={"status": "~^not_applied:boundary_inconsistent"}, date="ex_date", symbol="symbol")],
@@ -142,7 +149,7 @@ ITEMS = [
          resolution_evidence=None, reviewed_by=None, review_date=None, created_at=N7),
 
     dict(issue_id="OI-CA-009", legacy=["P6C-ca_candidate_unrecorded"], phase_origin="6C", dataset="cm", issue_category="corporate_action_candidate",
-         description="412 ratio-like price drops (1:1, 2:1, 3:1 bonus or 5:1, 10:1 split patterns) with no NSE record. 274 are sustained moves; 54 listing/series starts, 52 resumptions, 32 NSE base-price adjustments.",
+         description="412 ratio-like price drops (1:1, 2:1, 3:1 bonus or 5:1, 10:1 split patterns) with no NSE record. 274 are sustained moves; 54 listing/series starts, 52 resumptions, 32 NSE base-price adjustments. 7-1.2: 23 are on SME series (SM 14, ST 9); K1 applies them when SM/ST is requested and never to EQ/BE/BZ (tested on real data); the 7-1.2 return-exclusion table includes SM/ST.",
          root_cause="Unknown per event: possibly unrecorded corporate actions.",
          affected_fields="adjusted_close;adjustment_factor",
          sel=[dict(file=C6 + "candidate_unrecorded_corporate_actions.csv", where={}, date="date", symbol="symbol")],
@@ -498,14 +505,14 @@ ITEMS = [
 
     # ------------------------------------------------------------------ F&O
     dict(issue_id="OI-FO-001", legacy=["P6-lot_derived_unverified"], phase_origin="6A", dataset="reference/lot_sizes", issue_category="derived_unverified",
-         description="Lot sizes before 2024-07 (and 7 later contracts) are derived from OI multiples, not published by NSE.",
+         description="Lot sizes before 2024-07 (and 7 later contracts) are derived from OI multiples, not published by NSE. 7-1.2 evidence: 20,224 dated comparisons with 44 archived NSE fo_mktlots files agree in 20,167 and disagree in 57 (27 contracts, 17 symbols), listed with causes in fo_reference/lot_discrepancies.csv; the 7,090 published rows (2024-07-08 onward) have no dated NSE file to compare with.",
          root_cause="No NSE historical lot source in the dataset.", affected_date_end="2024-07-05", affected_fields="lot_size",
          sel=[dict(file=REF + "lot_sizes_labelled.csv", where={"verification_status": "derived_unverified"}, date="from_date", symbol="symbol", contract=["expiry", "instrument"])],
          expect=102088, current_status="ACCEPTED_LIMITATION", materiality="HIGH",
          materiality_reason="Rupee P&L, margin and position sizing scale with the lot; a wrong lot scales every result.",
          affected_research_types=[PNL, FUT, OPT], required_loader_action="FLAG_ROWS;RESTRICT",
          exclusion_policy="lot_size_status=derived_unverified; P&L/position-sizing research before 2024-07 returns RESTRICTED. Today's lot is never used for history.",
-         resolution_criteria="NSE historical lot circulars or files, reconciled per contract.", resolution_evidence=None,
+         resolution_criteria="NSE historical lot circulars or files, reconciled per contract; each of the 57 dated discrepancies explained by an NSE circular before any stored value changes.", resolution_evidence=None,
          reviewed_by="Nirmal (6A decision 3)", review_date="2026-12-09", created_at="2026-12-09"),
 
     dict(issue_id="OI-FO-002", legacy=[], phase_origin="6B", dataset="fo_unified", issue_category="eligibility",
@@ -734,12 +741,79 @@ ITEMS = [
          exclusion_policy="None.", resolution_criteria="Phase 7G tests run in CI and pass.", resolution_evidence=None,
          reviewed_by=None, review_date=None, created_at=N7),
     dict(issue_id="OI-PL-005", legacy=[], phase_origin="7", dataset="cm_adjusted", issue_category="restriction_enforcement",
-         description="In research version 7-1 the restriction engine told users that returns crossing held, boundary-rejected, unparsed and candidate-unrecorded corporate-action dates were excluded (OI-CA-002/003/004/009), but the loader did not apply or list those exclusions (risk K1 in the 7-1 report).",
+         description="In research version 7-1 the restriction engine told users that returns crossing held, boundary-rejected, unparsed and candidate-unrecorded corporate-action dates were excluded (OI-CA-002/003/004/009), but the loader did not apply or list those exclusions (risk K1 in the 7-1 report). 7-1.2 reconciliation: this record is the original loader defect only. It is fixed from 7-1.1; the remaining risks are separate items: OI-PL-007 (returns computed from cm() prices carry no K1 exclusion) and OI-PL-002 (direct raw reads bypass the loader).",
          root_cause="pit.returns accepted an optional exclusion list that no standard path supplied.", affected_fields="returns",
-         current_status="OPEN", materiality="HIGH",
+         current_status="RESOLVED", materiality="HIGH",
          materiality_reason="Adjusted-return studies on 7-1 would include returns across unadjusted corporate actions while the run record said they were excluded.",
          affected_research_types=[XS, TS, EV], required_loader_action="NONE",
-         exclusion_policy="Use research version 7-1.1 or later for returns; 7-1 is kept unchanged for reproducibility only.",
+         exclusion_policy="Research version 7-1 must not be used for return research; it is kept unchanged for reproducibility only. 7-1.1 and later apply K1 on the standard returns() path with no opt-out.",
          resolution_criteria="7-1.1 K1 tests (synthetic and real data) pass, the engine and returned data agree, return exclusions are in the run and exclusion manifests, and the reviewer accepts the evidence.",
-         resolution_evidence=None, reviewed_by=None, review_date=None, created_at=N7),
+         resolution_evidence="research/7-1.1/validation/phase7_tests.csv (K1-00..K1-11 pass); research/7-1.1/returns/return_exclusions.csv; reviewer approval of 7-1.1 with K1 enforced (Phase 7-1.2 brief, 2026-12-11)",
+         reviewed_by="Nirmal (7-1.2 brief: 7-1.1 approved with K1 enforced)", review_date="2026-12-11", created_at=N7,
+         next_action="None for 7-1.1+. Keep 7-1 out of return research."),
+
+    # ------------------------------------------------------------------ 7-1.2 review findings
+    dict(issue_id="OI-PL-006", legacy=[], phase_origin="7-1.1", dataset="research/7-1 manifests", issue_category="manifest_integrity",
+         description="The 7-1 build manifest (research/7-1/manifests/build_manifest.csv) records sha256 6376f0a0... and 14,223 bytes for example_run_lineage.json; the published file is 255df2ab... and 10,484 bytes.",
+         root_cause="The 7-1 manifest task hashed the copy on HF before the same commit replaced it. Fixed in 7-1.1 (same-commit files hashed from the local copy).",
+         affected_fields="build_manifest.csv row research/7-1/manifests/example_run_lineage.json",
+         fixed_count=1, count_source="research/7-1.1/determinism/determinism_report.csv (row manifests/build_manifest.csv, differing_rows)",
+         current_status="ACCEPTED_LIMITATION", materiality="LOW",
+         materiality_reason="One manifest row of an immutable version; the file itself reproduces; no research data affected.",
+         affected_research_types=[ALL], required_loader_action="NONE",
+         exclusion_policy="None. Verify 7-1 files against the 7-1.1 determinism report, not this one manifest row.",
+         resolution_criteria="None possible without rewriting 7-1 (not allowed). Documented.",
+         resolution_evidence="research/7-1.1/determinism/determinism_report.csv; repair/phase7/remediation_7-1.1/02_determinism.md",
+         reviewed_by=None, review_date=None, created_at=N72, next_action="None."),
+
+    dict(issue_id="OI-PL-007", legacy=[], phase_origin="7-1.2", dataset="cm_adjusted", issue_category="restriction_enforcement",
+         description="K1 return exclusions are applied by ResearchLoader.returns() only. Prices from ResearchLoader.cm() carry no exclusion, so a return a researcher computes from those prices (e.g. pct_change) includes returns K1 would exclude. The low-level pit.returns() also accepts no events.",
+         root_cause="Exclusions are return-level by design (prices are never changed); nothing stops a study from computing its own returns.",
+         affected_fields="returns computed outside returns()",
+         current_status="OPEN", materiality="MEDIUM",
+         materiality_reason="A study that computes its own returns silently includes the 353+ excluded returns (OI-CA-002/003/004/009, OI-CA-015).",
+         affected_research_types=[XS, TS, EV, IDXU], required_loader_action="WARN",
+         exclusion_policy="cm() records warning OI-PL-007 in every run manifest; studies must take returns from returns(); the CI access-policy test refuses pit.returns in studies/ and research code outside the loader.",
+         resolution_criteria="A study-level check that every return series in an official run comes from returns() (lineage), or reviewer acceptance.",
+         resolution_evidence=None, reviewed_by=None, review_date=None, created_at=N72,
+         next_action="Owner: Nirmal. Decide whether official runs must declare their return source in lineage."),
+
+    dict(issue_id="OI-CA-014", legacy=[], phase_origin="6C", dataset="cm_adjusted", issue_category="corporate_action_symbol_mapping",
+         description="6C-2 applies a factor to every symbol in apply_symbols, which includes every CM symbol sharing the event ISIN, whether or not symbol continuity approves the link. 26 applied events reach 23 symbols outside approved continuity (30 event-symbol pairs; a 31st pair, GATECH/STAMPEDE, is not applied); 29,306 row-event pairs of cm_adjusted are scaled (distinct rows and per-pair detail in research/7-1.2/corporate_actions/factor_links_outside_continuity.csv). In most cases NSE recorded the action under the current symbol while the shares then traded under an older one (e.g. PHILIPCARB/PCBL, KARDA/DHARAN).",
+         root_cause="repair_6c.company_symbols(): links_back (approved links) plus isin_syms (every CM symbol with the event ISIN).",
+         affected_fields="adjusted_open;adjusted_high;adjusted_low;adjusted_close;adjustment_factor",
+         fixed_count=29306, count_source="repair/phase7_1_2_review/apply_symbols_outside_continuity_affected_rows.csv (row-event pairs: rows before ex_session on the extra symbols, summed over pairs)",
+         current_status="OPEN", materiality="MEDIUM",
+         materiality_reason="Adjusted levels and some returns of 23 symbols depend on an identity link that continuity has not approved; withholding the factors would put raw split jumps back into the same series.",
+         affected_research_types=[XS, TS, EV], required_loader_action="WARN",
+         exclusion_policy="Factors unchanged (6C-2). cm() warns OI-CA-014 and lists the symbols whenever they are read; research/7-1.2/corporate_actions/factor_links_outside_continuity.csv lists every pair.",
+         resolution_criteria="Per pair: NSE symbol-change or ISIN evidence approving the link (then continuity is updated in a new version), or a documented adjustment decision to withhold the factor (new adjustment version).",
+         resolution_evidence=None, reviewed_by=None, review_date=None, created_at=N72,
+         next_action="Owner: Nirmal. Review the 30 applied pairs; decide link approval or factor withholding per pair."),
+
+    dict(issue_id="OI-CA-015", legacy=[], phase_origin="6C", dataset="corporate_actions", issue_category="corporate_action_symbol_mapping",
+         description="GATECH 2017-01-10 bonus 1:4 (NSE all.csv row 20576, ISIN INE224E01028) is filed under GATECH, which first traded on 2023-07-17. In 2017 the shares traded as STAMPEDE (EQ 2016-07-25 to 2020-06-18). NSE symbol-change line 286 records STAMPEDE to GATECH on 14-JUL-2023; continuity classes the pair ambiguous:isin_agrees_timing_differs (STAMPEDE last 2023-07-10, GATECH first 2023-07-17). The factor (0.8) failed the boundary test and was never applied; no STAMPEDE or GATECH price was changed.",
+         root_cause="NSE restates corporate actions under the current symbol; 6C added STAMPEDE to apply_symbols through the shared ISIN; continuity timing rule rejects the link because of a 4-session gap.",
+         affected_symbols_fixed="GATECH;STAMPEDE", affected_date_start="2017-01-10", affected_date_end="2017-01-10", affected_fields="returns",
+         fixed_count=1, count_source="research/7-1.2/returns/return_exclusions.csv (STAMPEDE EQ return across 2017-01-10)",
+         current_status="UNDER_REVIEW", materiality="MEDIUM",
+         materiality_reason="The one daily return of STAMPEDE across the bonus ex-date is excluded only under K1-2; the mapping itself is not established.",
+         affected_research_types=[XS, TS, EV], required_loader_action="EXCLUDE_RETURNS;WARN",
+         exclusion_policy="Mapping not established; histories not joined; factor not applied. K1-2 excludes the STAMPEDE return across 2017-01-10 (mapping_status isin_shared_in_cm_continuity_not_approved).",
+         resolution_criteria="NSE or company evidence of the bonus and of the STAMPEDE-GATECH identity on 2017-01-10, then a continuity decision; any factor change is a new adjustment version.",
+         resolution_evidence=None, reviewed_by=None, review_date=None, created_at=N72,
+         next_action="Owner: Nirmal. Decide the STAMPEDE-GATECH link (continuity) with NSE/company evidence."),
+
+    dict(issue_id="OI-UN-001", legacy=[], phase_origin="7B", dataset="universe", issue_category="universe_point_in_time",
+         description="871,285 in-life security-days are absent_unknown_reason: no row in CM and no other series traded. First observation is not a listing date and last observation is not a delisting date. 7-1.2 review: NSE's delivery file has a row for 168 of them (2002-2003); NSE's current suspension list (152 symbols, fetched 2026-12-11, no revocation dates) touches 119,952 but those symbols traded again later, so suspension is not confirmed; 102 spells end within 5 days before a listed suspension date.",
+         root_cause="CM bhavcopies list traded securities only; NSE publishes no historical suspension, listing or trading-status file in the dataset.",
+         affected_fields="universe status", fixed_count=871285, count_source="research/7-1.1/universe/cm_universe_nontraded_days.parquet (status absent_unknown_reason)",
+         current_status="OPEN", materiality="HIGH",
+         materiality_reason="Survivorship and liquidity filters depend on why a security did not trade; unknown days cannot be treated as suspended, delisted or omitted.",
+         affected_research_types=[XS, TS, IDXU], required_loader_action="FLAG_ROWS;WARN",
+         exclusion_policy="Status absent_unknown_reason kept; evidence attached in research/7-1.2/universe/absence_evidence.csv and spell_end_evidence.csv without changing any status; never treated as suspension or delisting; no survivorship-bias elimination is claimed.",
+         resolution_criteria="A dated NSE trading-status, suspension/revocation or listing history covering the period.",
+         resolution_evidence=None, reviewed_by=None, review_date=None, created_at=N72,
+         next_action="Owner: Nirmal. Obtain NSE historical suspension/revocation records if available."),
+
 ]

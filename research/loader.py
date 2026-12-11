@@ -268,7 +268,24 @@ class ResearchLoader:
                 "value_rs", "adjusted_open", "adjusted_high", "adjusted_low", "adjusted_close", "adjustment_factor",
                 "adjustment_version", "adjustment_coverage_status", "quality_flags"]
         self.warn("OI-CA-010", "Stage 1 price-return series: splits, bonuses and consolidations only; not total return")
+        self.warn("OI-PL-007", "Prices carry no K1 return exclusions: compute returns with ResearchLoader.returns(), never from these prices")
+        if C.REFERENCE_FILES["symbol_continuity"] not in self.lock["files"]:
+            self.warn("OI-CA-014", "factor links outside approved continuity could not be checked: symbol_continuity is not in this lock")
+            hit = []
+        else:
+            links = self.unapproved_factor_links()
+            hit = sorted(set(df.symbol) & set(links.extra_symbol)) if len(df) else []
+        if hit:
+            self.warn("OI-CA-014", "adjusted prices of these symbols include factors of another symbol joined through a shared CM ISIN, "
+                      "not through approved continuity", symbols=hit[:50], count=len(hit))
         return df[[c for c in keep if c in df.columns]].sort_values(["symbol", "series", "date"]).reset_index(drop=True)
+
+    def unapproved_factor_links(self):
+        """Factor rows whose apply_symbols include a symbol not linked by approved continuity (OI-CA-014)."""
+        if "unapproved_links" not in self._cache:
+            from . import pit
+            self._cache["unapproved_links"] = pit.unapproved_factor_links(self.table("adjustment_factors"), self.table("symbol_continuity"))
+        return self._cache["unapproved_links"]
 
     def _cm_quarantine(self, df):
         q = self.table("cm_spike_quarantine")[["date", "symbol", "series"]]

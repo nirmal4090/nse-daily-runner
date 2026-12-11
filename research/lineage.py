@@ -29,7 +29,9 @@ def run_record(loader, restriction_result, request, runner_commit, purpose):
                                    "lots": "range containing the date; derived lots flagged", "symbols": "as-of spells; ambiguous never joined",
                                    "returns": "consecutive observed sessions only; no return across gaps, quarantines or excluded events",
                                    "k1_return_exclusions": "loader.returns(): a daily return is excluded when its interval contains a held, "
-                                                           "boundary-rejected, unparsed or candidate-unrecorded event of the same symbol (rule K1-1)"},
+                                                           "boundary-rejected, unparsed or candidate-unrecorded event of the same symbol "
+                                                           f"(rule {__import__('research.pit', fromlist=['K1_RULE_VERSION']).K1_RULE_VERSION})",
+                                   "k1_rule_version": __import__("research.pit", fromlist=["K1_RULE_VERSION"]).K1_RULE_VERSION},
         "q8_reproduce": f"checkout runner {runner_commit}; load lock research/{C.RESEARCH_VERSION}/manifests/input_lock.json; "
                         f"ResearchLoader(lock, fetch per file at its locked revision, default {m['hf_revision']}) with the same request and overrides",
         "checks_run": m["checks_run"], "checks_failed": m["checks_failed"], "warnings": m["warnings"],

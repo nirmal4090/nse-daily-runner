@@ -336,7 +336,10 @@ def eligibility_spells(fut_dates, sessions, max_gap=0):
 
 
 # ============================================================================================ 7C K1 return exclusions
-K1_RULE_VERSION = "K1-1"
+# K1-2 (7-1.2): factor events also exclude returns of apply_symbols that 6C-2 joined to the event through a shared CM ISIN
+# while symbol continuity does not approve the link. Histories are still never joined; only the return is excluded.
+K1_ISIN_SHARED_APPLIES = True
+K1_RULE_VERSION = "K1-2" if K1_ISIN_SHARED_APPLIES else "K1-1"
 # (issue, factor-table status pattern, reason) -- the selectors are the register's own selectors for these issues
 K1_FACTOR_ISSUES = (
     ("OI-CA-002", r"^not_applied:held_pending_review", "held_event"),
@@ -345,8 +348,9 @@ K1_FACTOR_ISSUES = (
      "unparsed_event"),
 )
 K1_RULE = ("A daily close-to-close return is excluded when its interval (previous observation, this observation] contains the "
-           "event date for the same symbol. Factor-table events (held, boundary-rejected, unparsed) apply to every EQ/BE/BZ series "
-           "of the event symbol and of symbols linked to it by approved continuity (apply_symbols); event date = ex_session, or "
+           "event date for the same symbol. Factor-table events (held, boundary-rejected, unparsed) apply to every requested series "
+           "of the event symbol and of the other symbols in its apply_symbols: those linked by approved continuity and (K1-2) those "
+           "6C-2 joined through a shared CM ISIN; histories are never joined; event date = ex_session, or "
            "ex_date where no ex_session exists. Candidate unrecorded events (OI-CA-009) apply only to the registered symbol and "
            "series; event date = the candidate date. Multi-session returns are unusable when any component is excluded. "
            "Prices are never changed or removed.")
@@ -387,6 +391,8 @@ def return_exclusion_events(factors, candidates, continuity, factors_sha=None, c
                     ms = "event_symbol"
                 elif root(sym) == root(r["symbol"]):
                     ms = "linked_by_approved_continuity"
+                elif K1_ISIN_SHARED_APPLIES and str(r.get("isin") or "").strip():
+                    ms = "isin_shared_in_cm_continuity_not_approved"
                 else:
                     ms = "mapping_unestablished"
                 subj = str(r.get("nse_subject") or "").strip()
@@ -456,3 +462,112 @@ def return_exclusion_table(events, obs, sessions, security_ids=None):
             "previous_observation_date", "return_end_date", "gap_sessions", "applies", "not_applied_reason", "exclusion_reason",
             "classification", "mapping_status", "source_evidence", "source_file", "source_hash", "exclusion_rule_version"]
     return t[cols].sort_values(["issue_id", "event_date", "symbol", "series"]).reset_index(drop=True)
+
+
+# ============================================================================================ 7-1.2 review outputs
+def unapproved_factor_links(factors, continuity):
+    """Factor rows whose apply_symbols contain a symbol that approved continuity does not link to the event symbol
+    (6C-2 adds every CM symbol sharing the event ISIN). One row per (event, extra symbol). Nothing is changed."""
+    root = linked_root(continuity)
+    st = {}
+    for r in continuity.to_dict("records"):
+        st[(r["old_symbol"], r["new_symbol"])] = st[(r["new_symbol"], r["old_symbol"])] = r["status"]
+    out = []
+    for r in factors.to_dict("records"):
+        for x in [y for y in str(r.get("apply_symbols") or "").split("|") if y]:
+            if x == r["symbol"] or root(x) == root(r["symbol"]):
+                continue
+            out.append({"event_symbol": r["symbol"], "ex_date": r["ex_date"], "ex_session": r.get("ex_session"), "factor": r.get("factor"),
+                        "status": r.get("status"), "applied": str(r.get("applied")), "extra_symbol": x, "event_isin": r.get("isin"),
+                        "continuity_status_between": st.get((r["symbol"], x), "no_direct_continuity_row")})
+    cols = ["event_symbol", "ex_date", "ex_session", "factor", "status", "applied", "extra_symbol", "event_isin", "continuity_status_between"]
+    return pd.DataFrame(out, columns=cols).sort_values(["event_symbol", "ex_date", "extra_symbol"]).reset_index(drop=True)
+
+
+LOT_DISCREPANCY_CAUSES = ("contract_identity_mismatch", "effective_date_mismatch", "incorrect_historical_derivation",
+                          "source_or_archive_problem", "unresolved")
+
+
+def lot_discrepancies(cmp_, snaps, lots):
+    """Register of dated lot comparisons that disagree (7-1.1 independent check), with a cause assigned only from evidence in
+    the NSE files and the table itself; ratios alone are never used. The stored lot values are not changed."""
+    lt = lots[lots.instrument == "FUT"].copy()
+    lt["mon"] = pd.to_datetime(lt.expiry).dt.strftime("%b-%y").str.upper()
+    sh = dict(zip(snaps.source, snaps.get("sha256", pd.Series("", index=snaps.index)).fillna("")))
+    sha_dates = {}
+    for src, d in zip(snaps.source, snaps.snapshot_date):
+        if sh.get(src):
+            sha_dates.setdefault(sh[src], set()).add(d)
+    disc = cmp_[cmp_.result == "discrepancy"].sort_values(["snapshot_date", "symbol", "month", "snapshot"]).reset_index(drop=True)
+    out = []
+    for i, d in enumerate(disc.to_dict("records"), 1):
+        rows = lt[(lt.symbol == d["symbol"]) & (lt.mon == d["month"])].sort_values("from_date")
+        inr = rows[(rows.from_date <= d["snapshot_date"]) & (rows.to_date >= d["snapshot_date"])]
+        same = cmp_[(cmp_.snapshot == d["snapshot"]) & (cmp_.symbol == d["symbol"])]
+        other = cmp_[(cmp_.symbol == d["symbol"]) & (cmp_.month == d["month"])]
+        nse_vals = set(other.nse_lot)
+        seq = list(rows.lot_size)
+        flips = sum(1 for a, b in zip(seq, seq[1:]) if a != b)
+        n_exp = rows.expiry.nunique()
+        try:
+            close = abs(float(d["nse_lot"]) - float(d["table_lot"])) <= 0.05 * float(d["nse_lot"])
+        except ValueError:
+            close = False
+        evid = []
+        if n_exp > 1:
+            cause = "contract_identity_mismatch"
+            evid.append(f"{n_exp} expiries in {d['month']} for {d['symbol']}; the NSE file keys lots by month")
+        elif str(int(float(d["table_lot"]))) in nse_vals:
+            cause = "effective_date_mismatch"
+            evid.append("the table lot appears in an NSE file for the same contract on another date: the lot changed during the contract's life and the table carries it for the wrong period")
+        elif same.nse_lot.nunique() > 1:
+            cause = "incorrect_historical_derivation"
+            evid.append("the NSE file lists different lots for different months of this symbol on the snapshot date; the derivation gives one lot per symbol per day")
+        elif flips >= 2:
+            cause = "incorrect_historical_derivation"
+            evid.append(f"the derived lot for this contract changes {flips} times (unstable OI-multiple derivation)")
+        elif close:
+            cause = "incorrect_historical_derivation"
+            evid.append("the derived value is within 5% of NSE's value and never appears in an NSE file (OI-multiple rounding)")
+        else:
+            cause = "unresolved"
+            evid.append("no evidence in the NSE files or the table explains the difference")
+        dup = sorted(sha_dates.get(sh.get(d["snapshot"], ""), set()) - {d["snapshot_date"]})
+        archive_flag = bool(dup)
+        out.append({"disc_id": f"LD-{i:03d}", "symbol": d["symbol"], "contract_month": d["month"], "expiries": "|".join(sorted(set(rows.expiry))),
+                    "comparison_date": d["snapshot_date"], "nse_lot": d["nse_lot"], "stored_lot": d["table_lot"], "stored_status": d["table_status"],
+                    "stored_row_from": "|".join(inr.from_date), "stored_row_to": "|".join(inr.to_date),
+                    "stored_rows_for_contract": ";".join(f"{a}..{b}:{c}" for a, b, c in zip(rows.from_date, rows.to_date, rows.lot_size)),
+                    "nse_source": d["snapshot"], "nse_source_sha256": sh.get(d["snapshot"], ""),
+                    "nse_values_same_contract_other_dates": ";".join(f"{a}:{b}" for a, b in sorted(zip(other.snapshot_date, other.nse_lot)) if a),
+                    "cause": cause, "cause_evidence": "; ".join(evid),
+                    "archive_content_date_uncertain": archive_flag,
+                    "archive_note": ("identical file content captured on " + ",".join(dup)) if archive_flag else "",
+                    "resolution": "unresolved: stored value kept; contract restricted for P&L and position sizing",
+                    "confidence_after_review": "discrepant_with_dated_nse_file"})
+    return pd.DataFrame(out)
+
+
+def absence_evidence(unknown, suspensions, delivery_present, spells):
+    """Evidence attached to absent_unknown_reason security-days without changing their status.
+    unknown: date, symbol, series; suspensions: symbol, suspension_date (NSE current list, retrospective);
+    delivery_present: date, symbol, series rows present in the NSE delivery file; spells: universe spells."""
+    u = unknown.copy()
+    dp = set(zip(delivery_present.date, delivery_present.symbol, delivery_present.series))
+    u["nse_delivery_file_has_row"] = [(a, b, c) in dp for a, b, c in zip(u.date, u.symbol, u.series)]
+    sd = dict(zip(suspensions.symbol, suspensions.suspension_date))
+    u["nse_suspension_list_date"] = u.symbol.map(sd)
+    u["on_or_after_listed_suspension_date"] = [bool(x) and d >= x for d, x in zip(u.date, u.nse_suspension_list_date.fillna(""))]
+    u["classification"] = "absent_unknown_reason"
+    u["evidence_class"] = np.where(u.nse_delivery_file_has_row, "other_nse_file_records_trading (possible CM omission; not confirmed)",
+                                   np.where(u.on_or_after_listed_suspension_date,
+                                            "after_nse_listed_suspension_date (retrospective list; not confirmed: symbol traded again later)",
+                                            "none"))
+    ev = u[u.evidence_class != "none"].reset_index(drop=True)
+    sp = spells.copy()
+    sp["nse_suspension_list_date"] = sp.symbol.map(sd)
+    sp["end_evidence"] = [
+        "nse_suspension_list: suspended within 5 calendar days after last observation (retrospective list)"
+        if x and lo <= x and (pd.Timestamp(x) - pd.Timestamp(lo)).days <= 5 else ""
+        for x, lo in zip(sp.nse_suspension_list_date.fillna(""), sp.last_observed)]
+    return ev, sp[["symbol", "series", "last_observed", "end_reason", "nse_suspension_list_date", "end_evidence"]]
