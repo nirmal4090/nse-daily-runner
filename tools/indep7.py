@@ -141,8 +141,15 @@ def run(fetch, rev, out):
         got = 0
         for ts, orig in chosen:
             try:
-                with urllib.request.urlopen(urllib.request.Request(f"https://web.archive.org/web/{ts}id_/{orig}", headers={"User-Agent": "research-validation"}), timeout=60) as fh:
-                    raw = fh.read()
+                for attempt in range(4):   # 7-1.2: Wayback rate-limits; retry with backoff before recording a failure
+                    try:
+                        with urllib.request.urlopen(urllib.request.Request(f"https://web.archive.org/web/{ts}id_/{orig}", headers={"User-Agent": "research-validation"}), timeout=60) as fh:
+                            raw = fh.read()
+                        break
+                    except Exception:
+                        if attempt == 3:
+                            raise
+                        time.sleep(10 * (attempt + 1))
                 snaps.append(("web_archive", f"https://web.archive.org/web/{ts}id_/{orig}", f"{ts[:4]}-{ts[4:6]}-{ts[6:8]}", raw.decode("latin-1")))
                 got += 1
             except Exception as e:
