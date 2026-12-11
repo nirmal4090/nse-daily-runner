@@ -1137,5 +1137,23 @@ def indep7():
                       "lot_results": res["lots"].get("by_status_result"), "pdfs": res["pdfs"], "vedl": {k: v for k, v in res["vedl"].items() if k != "boundary"}}, default=str)[:3000])
 
 
+def lotstats():
+    """Counts only (public log): how the dated lot comparisons that disagree are distributed."""
+    lp = retry(hf_hub_download, hf_sync.repo_id(), f"{HFOUT}/independent/lot_size_vs_nse_files.csv", repo_type="dataset", token=hf_sync.api.token, cache_dir="/tmp/r7l")
+    d = pd.read_csv(lp, dtype=str, keep_default_na=False)
+    x = d[d.result == "discrepancy"].copy()
+    x["ratio"] = (x.nse_lot.astype(float) / x.table_lot.astype(float)).round(3)
+    x["kind"] = x.snapshot.str.startswith("repair/").map({True: "probe", False: "archive"})
+    x["snap_year"] = x.snapshot_date.str[:4]
+    nc = d[d.result == "unavailable_no_table_row_on_snapshot_date"]
+    ncd = nc[[str(a) not in str(b).split(";") for a, b in zip(nc.nse_lot, nc.table_lot)]]
+    print(json.dumps({"discrepancies": len(x), "by_kind": x.kind.value_counts().to_dict(), "by_snapshot_year": x.snap_year.value_counts().sort_index().to_dict(),
+                      "by_ratio": x.ratio.astype(str).value_counts().head(12).to_dict(), "by_status": x.table_status.value_counts().to_dict(),
+                      "distinct_symbols": int(x.symbol.nunique()), "distinct_contracts": int(x[["symbol", "month"]].drop_duplicates().shape[0]),
+                      "not_comparable": len(nc), "not_comparable_by_kind": nc.snapshot.str.startswith("repair/").map({True: "probe", False: "archive"}).value_counts().to_dict(),
+                      "not_comparable_lot_differs": len(ncd), "not_comparable_lot_differs_by_status": ncd.table_status.value_counts().to_dict(),
+                      "not_comparable_lot_differs_probe": int(ncd.snapshot.str.startswith("repair/").sum())}))
+
+
 if __name__ == "__main__":
-    {"open_items": open_items, "pin": pin, "pin_derived": pin_derived, "build": build, "validate7": validate7, "manifest7": manifest7, "determinism7": determinism7, "indep7": indep7}[sys.argv[1]]()
+    {"open_items": open_items, "pin": pin, "pin_derived": pin_derived, "build": build, "validate7": validate7, "manifest7": manifest7, "determinism7": determinism7, "indep7": indep7, "lotstats": lotstats}[sys.argv[1]]()
