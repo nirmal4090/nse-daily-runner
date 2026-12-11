@@ -1600,4 +1600,5 @@ def compare712():
 
 
 if __name__ == "__main__":
-    {"open_items": open_items, "pin": pin, "pin_derived": pin_derived, "build": build, "validate7": validate7, "manifest7": manifest7, "determinism7": determinism7, "indep7": indep7, "lotstats": lotstats, "verify_manifest": verify_manifest, "review72": review72, "compare712": compare712}[sys.argv[1]]()
+    {"open_items": open_items, "pin": pin, "pin_derived": pin_derived, "build": build, "validate7": validate7, "manifest7": manifest7, "determinism7": determinism7, "indep7": indep7, "lotstats": lotstats, "verify_manifest": verify_manifest, "review72": review72, "compare712": compare712,
+     **{t: (lambda t=t: getattr(__import__("repair_73"), t)()) for t in ("pin73", "audit73", "determinism73", "compare73", "manifest73", "verify73")}}[sys.argv[1]]()
