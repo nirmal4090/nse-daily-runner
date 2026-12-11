@@ -533,7 +533,8 @@ def lot_discrepancies(cmp_, snaps, lots):
             cause = "unresolved"
             evid.append("no evidence in the NSE files or the table explains the difference")
         dup = sorted(sha_dates.get(sh.get(d["snapshot"], ""), set()) - {d["snapshot_date"]})
-        archive_flag = bool(dup)
+        verified = str(d.get("capture_date_verified", "")).lower() == "true"
+        archive_flag = bool(dup) or ("capture_date_verified" in d and not verified)
         out.append({"disc_id": f"LD-{i:03d}", "symbol": d["symbol"], "contract_month": d["month"], "expiries": "|".join(sorted(set(rows.expiry))),
                     "comparison_date": d["snapshot_date"], "nse_lot": d["nse_lot"], "stored_lot": d["table_lot"], "stored_status": d["table_status"],
                     "stored_row_from": "|".join(inr.from_date), "stored_row_to": "|".join(inr.to_date),
@@ -542,7 +543,10 @@ def lot_discrepancies(cmp_, snaps, lots):
                     "nse_values_same_contract_other_dates": ";".join(f"{a}:{b}" for a, b in sorted(zip(other.snapshot_date, other.nse_lot)) if a),
                     "cause": cause, "cause_evidence": "; ".join(evid),
                     "archive_content_date_uncertain": archive_flag,
-                    "archive_note": ("identical file content captured on " + ",".join(dup)) if archive_flag else "",
+                    "archive_note": "; ".join(x for x in [("identical file content captured on " + ",".join(dup)) if dup else "",
+                                                           "capture date not verified (requested Wayback timestamp; the served capture was not recorded)"
+                                                           if "capture_date_verified" in d and not verified else ""] if x),
+                    "found_in_runs": d.get("found_in_runs", ""),
                     "resolution": "unresolved: stored value kept; contract restricted for P&L and position sizing",
                     "confidence_after_review": "discrepant_with_dated_nse_file"})
     return pd.DataFrame(out)

@@ -127,6 +127,7 @@ def run(fetch, rev, out):
 
     snaps = [("nse_probe", "repair/06b_audit/probe/nse_fo_mktlots.csv", None, open(fetch("repair/06b_audit/probe/nse_fo_mktlots.csv"), "rb").read().decode("latin-1"))]
     wb_status = "not attempted"
+    served = {}
     try:
         cdx = []
         for u in ("nseindia.com/content/fo/fo_mktlots.csv", "archives.nseindia.com/content/fo/fo_mktlots.csv", "www1.nseindia.com/content/fo/fo_mktlots.csv"):
@@ -138,24 +139,36 @@ def run(fetch, rev, out):
         cdx = [c for c in cdx if c[0][:8] <= "20261204"]
         step = max(1, len(cdx) // 60)
         chosen = cdx[::step][:60]
-        got = 0
+        got, redirected_dupes = 0, 0
         for ts, orig in chosen:
             try:
                 for attempt in range(4):   # 7-1.2: Wayback rate-limits; retry with backoff before recording a failure
                     try:
                         with urllib.request.urlopen(urllib.request.Request(f"https://web.archive.org/web/{ts}id_/{orig}", headers={"User-Agent": "research-validation"}), timeout=60) as fh:
                             raw = fh.read()
+                            final_url, memento = fh.geturl(), fh.headers.get("Memento-Datetime", "")
                         break
                     except Exception:
                         if attempt == 3:
                             raise
                         time.sleep(10 * (attempt + 1))
-                snaps.append(("web_archive", f"https://web.archive.org/web/{ts}id_/{orig}", f"{ts[:4]}-{ts[4:6]}-{ts[6:8]}", raw.decode("latin-1")))
-                got += 1
+                # 7-1.2: Wayback redirects a requested timestamp to the nearest capture it holds. Use the capture actually
+                # served (redirect URL / Memento-Datetime), never the requested one, and drop repeats of the same capture.
+                m_ = re.search(r"/web/(\d{14})", final_url or "")
+                act = m_.group(1) if m_ else ts
+                src_ = f"https://web.archive.org/web/{act}id_/{orig}"
+                served[src_] = {"requested_timestamp": ts, "served_timestamp": act, "memento_datetime": memento,
+                                "redirected": act != ts}
+                if any(x[1] == src_ for x in snaps):
+                    redirected_dupes += 1
+                else:
+                    snaps.append(("web_archive", src_, f"{act[:4]}-{act[4:6]}-{act[6:8]}", raw.decode("latin-1")))
+                    got += 1
             except Exception as e:
                 snaps.append(("web_archive_failed", f"{ts} {orig}", f"{ts[:4]}-{ts[4:6]}-{ts[6:8]}", f"ERROR {type(e).__name__}"))
             time.sleep(1.5)
-        wb_status = f"{len(cdx)} distinct snapshots listed; {len(chosen)} chosen; {got} fetched"
+        wb_status = (f"{len(cdx)} distinct snapshots listed; {len(chosen)} chosen; {got} distinct captures fetched; "
+                     f"{sum(1 for v in served.values() if v['redirected'])} requests redirected to another capture; {redirected_dupes} repeats dropped")
     except Exception as e:
         wb_status = f"unavailable: {type(e).__name__}: {str(e)[:120]}"
     comp = []
@@ -169,7 +182,8 @@ def run(fetch, rev, out):
         except csv.Error as e:
             snapmeta.append({"kind": kind, "source": src, "snapshot_date": d, "entries": 0, "note": f"PARSE_ERROR {e}"})
             continue
-        snapmeta.append({"kind": kind, "source": src, "snapshot_date": d, "entries": len(m), "sha256": hashlib.sha256(txt.encode("latin-1", "replace")).hexdigest()})
+        snapmeta.append({"kind": kind, "source": src, "snapshot_date": d, "entries": len(m), "sha256": hashlib.sha256(txt.encode("latin-1", "replace")).hexdigest(),
+                         **served.get(src, {})})
         if kind == "nse_probe":
             d = probe_date  # HF commit date of the probe file: the fetch happened on or before it
         for (sym, mon), lot in m.items():

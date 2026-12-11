@@ -380,7 +380,7 @@ def lots_union(fetch_ver, out):
     deduplicated on (snapshot, symbol, month); a conflicting duplicate is reported, never resolved silently."""
     import hashlib
     parts, sparts, src = [], [], {}
-    for v in ("7-1.1", "7-1.2"):
+    for v in ("7-1.2", "7-1.1"):   # 7-1.2 first: its rows carry the capture Wayback actually served, so they win duplicates
         pc, ps = fetch_ver(v, "independent/lot_size_vs_nse_files.csv"), fetch_ver(v, "independent/lot_size_snapshots.csv")
         src[v] = {"comparisons_sha256": hashlib.sha256(open(pc, "rb").read()).hexdigest(),
                   "snapshots_sha256": hashlib.sha256(open(ps, "rb").read()).hexdigest()}
@@ -394,12 +394,17 @@ def lots_union(fetch_ver, out):
     cols = [x for x in c.columns if x != "from_run"]
     conflict = c.drop_duplicates(cols).duplicated(k, keep=False)
     runs = c.groupby(k).from_run.agg(lambda x: "|".join(sorted(set(x)))).rename("found_in_runs")
-    u = c.drop_duplicates(k).drop(columns="from_run").merge(runs.reset_index(), on=k)
+    u = c.drop_duplicates(k).merge(runs.reset_index(), on=k)
     sn = pd.concat(sparts, ignore_index=True)
-    su = sn.drop_duplicates("source").drop(columns="from_run")
+    su = sn.drop_duplicates("source")
+    verified = set(su[(su.from_run == "7-1.2") & (su.get("served_timestamp", pd.Series("", index=su.index)).fillna("") != "")].source)
+    verified |= set(su[su.kind == "nse_probe"].source)
+    u["capture_date_verified"] = u.snapshot.isin(verified)
+    u, su = u.drop(columns="from_run"), su.drop(columns="from_run")
     u.to_csv(f"{out}/lot_size_vs_nse_files_union.csv", index=False, lineterminator="\n")
     su.to_csv(f"{out}/lot_size_snapshots_union.csv", index=False, lineterminator="\n")
     d = u[u.result == "discrepancy"]
     return {"sources": src, "union_rows": len(u), "union_discrepancies": len(d), "conflicting_duplicates": int(conflict.sum()),
             "discrepancies_by_runs": d.found_in_runs.value_counts().to_dict(), "union_snapshots": int(su.source.nunique()),
+            "discrepancies_capture_date_verified": int(d.capture_date_verified.sum()),
             "discrepancy_contracts": int(d[["symbol", "month"]].drop_duplicates().shape[0]), "discrepancy_symbols": int(d.symbol.nunique())}

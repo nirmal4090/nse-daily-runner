@@ -75,8 +75,10 @@ REFERENCE_FILES = {
     "open_items": "research/7-1.2/open_items/research_open_items.csv",
     # 7-1.2 review evidence (each pinned at its own HF revision)
     "nse_suspended_list": "repair/phase7_1_2_review/nse_suspended.csv",          # NSE current suspension list, fetched 2026-12-11 (retrospective)
-    "lot_nse_comparisons": "research/7-1.1/independent/lot_size_vs_nse_files.csv",  # 7-1.1 dated comparisons with NSE lot files
-    "lot_nse_snapshots": "research/7-1.1/independent/lot_size_snapshots.csv",
+    # 7-1.2: frozen union of the 7-1.1 and 7-1.2 Wayback comparisons (captures fetched differ between runs; 7-1.2 rows record the
+    # capture actually served). Written once by `review72 lotsu`, then locked.
+    "lot_nse_comparisons": "repair/phase7_1_2_review/lot_size_vs_nse_files_union.csv",
+    "lot_nse_snapshots": "repair/phase7_1_2_review/lot_size_snapshots_union.csv",
     "nse_delisted": "repair/06b_audit/probe/nse_delisted.csv",
 }
 
